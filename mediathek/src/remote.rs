@@ -93,6 +93,10 @@ pub struct Known {
 }
 
 impl Remote {
+    /// Leer, aber mit neuen Nummern. So passt nichts zu Dateien im Zwischenspeicher, die noch vom vorigen Server stammen.
+    pub fn emptied(&self) -> Self {
+        Remote { next: self.next, ..Remote::default() }
+    }
     fn at(&self, id: u32) -> Option<usize> {
         self.photos.binary_search_by_key(&id, |far| far.photo.id).ok()
     }
@@ -175,6 +179,10 @@ impl Remote {
             if let Some(old) = old.and_then(|id| self.get_mut(id)) {
                 far.shown |= old.shown;
                 far.photo.broken = old.photo.broken && old.photo.changed == far.photo.changed;
+                // Bis zum nächsten `pair` steht es sonst kurz zweimal da.
+                if far.sum == old.sum {
+                    far.twins = core::mem::take(&mut old.twins);
+                }
                 *old = far;
             } else {
                 // Neue Nummern sind immer die höchsten, die Reihenfolge stimmt also.

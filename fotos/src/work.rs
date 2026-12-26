@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Alles, was dauern kann, läuft in eigenen Threads und meldet sich mit einer Nachricht beim Fenster: Ordner durchsehen, Aufnahmedaten lesen,
 //! Vorschaubilder, Importieren, Kopien.
-use crate::cell::{self, read_all, write_all, Error, Reader};
-use alloc::{boxed::Box, collections::{BTreeMap, BTreeSet}, format, string::String, vec::Vec};
+use crate::{cell::{self, read_all, write_all, Error, Reader}, net::Line, remote};
+use alloc::{boxed::Box, collections::{BTreeMap, BTreeSet}, format, string::String, sync::Arc, vec::Vec};
 use client::{kernel32::*, last_error, Found, Mutex, NO_HANDLE};
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering::SeqCst};
 use grafik::png::Picture;
-use mediathek::{head::{self, Head, Kind}, state::{amount, long_side}, store, time, Library, Look, Moment, Path, Photo, Recipe, Seen};
+use mediathek::{head::{self, Head, Kind}, immich, remote::FAR, state::{amount, long_side}, store, time, Library, Look, Moment, Path, Photo, Recipe, Seen};
 use ordner::names::{folded, free, join, name, units};
 use papierkorb::{ended, size_of};
 
@@ -25,9 +25,12 @@ const LINK: u32 = 0x400;
 /// Versteckt oder vom System
 const QUIET: u32 = 6;
 /// Vorschaubilder auf Vorrat passen in dieses Quadrat.
-const SMALL_SIDE: u32 = 512;
+pub const SMALL_SIDE: u32 = 512;
 /// So viele Bilder entstehen höchstens gleichzeitig, auch wenn es mehr Prozessorkerne gibt: Jedes braucht Speicher.
 const MOST_WORKERS: usize = 8;
+/// So viele Vorschaubilder kommen höchstens gleichzeitig von Immich. Sie belegen keine der Stellen für Bilder von diesem PC, damit ein
+/// langsamer Server die nie aufhält.
+const MOST_FETCHERS: usize = 4;
 /// So viele Punkte haben alle zusammen, die gerade entstehen. Ein noch größeres Bild entsteht allein.
 const MOST_POINTS: u64 = 200_000_000;
 
@@ -35,8 +38,8 @@ const MOST_POINTS: u64 = 200_000_000;
 #[link(name = "kernel32", kind = "raw-dylib")]
 extern "system" {
     fn CreateThread(security: u64, stack: u64, entry: usize, argument: u64, flags: u32, id: u64) -> u64;
-    fn GetCurrentThread() -> u64;
-    fn SetThreadPriority(thread: u64, priority: i32) -> i32;
+    pub fn GetCurrentThread() -> u64;
+    pub fn SetThreadPriority(thread: u64, priority: i32) -> i32;
     fn FileTimeToSystemTime(time: *const u64, parts: *mut [u16; 8]) -> i32;
     fn SystemTimeToTzSpecificLocalTime(zone: u64, from: *const [u16; 8], to: *mut [u16; 8]) -> i32;
     fn GetLocalTime(parts: *mut [u16; 8]);
@@ -248,9 +251,12 @@ pub struct Order {
     pub height: i32,
     /// Bis dahin ist dort nur eine graue Fläche zu sehen.
     pub grey: bool,
+    /// Gesetzt, wenn es bei Immich liegt
+    pub key: Option<immich::Key>,
 }
-/// Was an Vorschaubildern zu tun ist. Zwei Gruppen von Threads arbeiten daran: Die einen holen Fertiges aus dem Vorrat, das dauert nur
-/// wenige Millisekunden. Die anderen lassen neue entstehen. So muss Fertiges nie auf Neues warten.
+/// Was an Vorschaubildern zu tun ist. Drei Gruppen von Threads arbeiten daran: Die einen holen Fertiges aus dem Vorrat, das dauert nur
+/// wenige Millisekunden. Die anderen lassen neue entstehen, die dritten holen neue von Immich. So muss Fertiges nie auf Neues warten und
+/// nichts auf das Netz.
 struct Desk {
     window: u64,
     store: Path,
@@ -270,9 +276,12 @@ struct Desk {
     points: u64,
     /// Fertig, aber noch nicht abgeholt
     done: Vec<Small>,
+    /// Die Verbindung zu Immich und ihre Nummer, solange der Server antwortet
+    line: Option<(Arc<Line>, u32)>,
+    fetchers: usize,
 }
 static DESK: Mutex<Desk> = Mutex::new(Desk { window: 0, store: Vec::new(), plan: Vec::new(), missing: BTreeSet::new(), active: BTreeSet::new(), stock: Vec::new(), lookers: 0, makers: 0,
-    stocking: 0, points: 0, done: Vec::new() });
+    stocking: 0, points: 0, done: Vec::new(), line: None, fetchers: 0 });
 /// Ereignis, das jedes fertige Vorschaubild meldet
 static ARRIVED: AtomicU64 = AtomicU64::new(0);
 static WORKERS: AtomicU32 = AtomicU32::new(2);
@@ -290,7 +299,7 @@ impl Desk {
     }
     /// Das nächste neue und ob es nur für den Vorrat ist
     fn next_make(&mut self, workers: usize) -> Option<(Photo, bool)> {
-        let open = self.plan.iter().map(|order| &order.photo).find(|photo| self.missing.contains(&photo.id) && !self.active.contains(&photo.id));
+        let open = self.plan.iter().filter(|order| order.key.is_none()).map(|order| &order.photo).find(|photo| self.missing.contains(&photo.id) && !self.active.contains(&photo.id));
         if let Some(photo) = open {
             // Auch ein riesiges Bild kommt dran, sobald die anderen fertig sind.
             return self.has_room(photo).then(|| (photo.clone(), false));
@@ -310,6 +319,22 @@ impl Desk {
         }
         None
     }
+    /// Das nächste, das von Immich kommen muss. Nur was gerade im Plan steht: Was vorbeigerollt ist, holt niemand mehr.
+    fn next_fetch(&self) -> Option<(Photo, immich::Key, Arc<Line>, u32)> {
+        let (line, turn) = self.line.clone()?;
+        self.plan.iter().filter(|order| self.missing.contains(&order.photo.id) && !self.active.contains(&order.photo.id)).find_map(|order| Some((order.photo.clone(), order.key?, line.clone(), turn)))
+    }
+}
+/// Ab jetzt kommen Vorschaubilder von Immich über diese Verbindung, oder keine mehr. `forget` = auch, was von dort schon bekannt war
+pub fn connect(line: Option<(Arc<Line>, u32)>, forget: bool) {
+    let mut desk = DESK.lock();
+    desk.line = line;
+    if forget {
+        desk.missing.retain(|&id| id < FAR);
+        desk.plan.retain(|order| order.key.is_none());
+    }
+    drop(desk);
+    staff();
 }
 /// Einmal am Anfang
 pub unsafe fn prepare(window: u64, store: Path) {
@@ -346,28 +371,31 @@ pub unsafe fn wait(time: u32) {
 /// Startet so viele Threads, wie es gerade Arbeit gibt.
 fn staff() {
     let workers = WORKERS.load(SeqCst) as usize;
-    let (looks, makes) = {
+    let (looks, makes, fetches) = {
         let mut desk = DESK.lock();
         let open = desk.plan.iter().filter(|order| !desk.active.contains(&order.photo.id));
-        let (missing, unknown): (Vec<_>, Vec<_>) = open.map(|order| order.photo.id).partition(|id| desk.missing.contains(id));
+        let (missing, unknown): (Vec<_>, Vec<_>) = open.partition(|order| desk.missing.contains(&order.photo.id));
+        let far = missing.iter().filter(|order| order.key.is_some()).count();
+        let fetches = if desk.line.is_some() { far.min(MOST_FETCHERS.saturating_sub(desk.fetchers)) } else { 0 };
         let looks = unknown.len().min(workers.saturating_sub(desk.lookers));
         let stock = desk.stock.len().min((workers / 2).max(1).saturating_sub(desk.stocking));
-        let makes = (missing.len() + stock).min(workers.saturating_sub(desk.makers));
+        let makes = (missing.len() - far + stock).min(workers.saturating_sub(desk.makers));
         desk.lookers += looks;
         desk.makers += makes;
-        (looks, makes)
+        desk.fetchers += fetches;
+        (looks, makes, fetches)
     };
-    for number in 0..looks + makes {
-        let is_look = number < looks;
+    for number in 0..looks + makes + fetches {
+        let (is_look, is_make) = (number < looks, (looks..looks + makes).contains(&number));
         let started = try_spawn(move || unsafe {
             // THREAD_PRIORITY_BELOW_NORMAL: Das Fenster geht vor.
             SetThreadPriority(GetCurrentThread(), -1);
-            if is_look { look() } else { produce(workers) }
+            if is_look { look() } else if is_make { produce(workers) } else { fetch() }
         });
         if started.is_err() {
             // Beim nächsten Zeichnen noch einmal
             let mut desk = DESK.lock();
-            if is_look { desk.lookers -= 1 } else { desk.makers -= 1 }
+            *(if is_look { &mut desk.lookers } else if is_make { &mut desk.makers } else { &mut desk.fetchers }) -= 1;
         }
     }
 }
@@ -431,6 +459,25 @@ unsafe fn produce(workers: usize) {
         }
     }
 }
+/// Holt neue von Immich, solange das Fenster welche braucht.
+unsafe fn fetch() {
+    loop {
+        let (photo, key, line, turn, store) = {
+            let mut desk = DESK.lock();
+            let Some((photo, key, line, turn)) = desk.next_fetch() else {
+                desk.fetchers -= 1;
+                return;
+            };
+            desk.active.insert(photo.id);
+            (photo, key, line, turn, desk.store.clone())
+        };
+        let result = remote::open_small(&line, &store, &photo, key).map(|(picture, real)| {
+            keep_small(&store, &photo, &picture, real, |path, data| remote::put(turn, path, data));
+            (picture, real)
+        });
+        deliver(&photo, result);
+    }
+}
 /// Bringt ein Vorschaubild auf die Größe, die das Fenster jetzt braucht, und legt es bereit.
 unsafe fn deliver(photo: &Photo, result: Result<Kept, Error>) {
     let order = {
@@ -466,7 +513,8 @@ unsafe fn deliver(photo: &Photo, result: Result<Kept, Error>) {
 /// Kopf einer Datei im Vorrat: Zeit der Bilddatei, wahre Maße, Länge des JPEG dahinter
 const SMALL_HEAD: usize = 20;
 fn small_name(store: &[u16], id: u32) -> Path {
-    join(&join(store, &units("Vorschau")), &units(&format!("{id:08x}.bild")))
+    let store = if id < FAR { store.to_vec() } else { remote::folder(store) };
+    join(&join(&store, &units("Vorschau")), &units(&format!("{id:08x}.bild")))
 }
 pub unsafe fn load(path: &[u16], most: u64) -> Option<Vec<u8>> {
     let file = CreateFileW(ended(path).as_ptr(), 0x8000_0000, 7, 0, 3, 0, 0);
@@ -508,7 +556,7 @@ fn check_small(head: &[u8], changed: u64, size: u64) -> Option<(u32, u32)> {
     let long = |at: usize| u32::from_le_bytes(head[at..at + 4].try_into().unwrap());
     (head[..8] == changed.to_le_bytes() && u64::from(long(16)) + SMALL_HEAD as u64 == size).then(|| (long(8), long(12)))
 }
-type Kept = (Picture, (u32, u32));
+pub type Kept = (Picture, (u32, u32));
 /// Holt das Vorschaubild aus dem Vorrat, groß genug für diese Fläche. Darin liegt nur, was dieses Programm selbst geschrieben hat.
 unsafe fn small(store: &[u16], photo: &Photo, (width, height): (i32, i32)) -> Option<Kept> {
     let data = load(&small_name(store, photo.id), 4 << 20).filter(|data| data.len() > SMALL_HEAD)?;
@@ -519,14 +567,17 @@ unsafe fn small(store: &[u16], photo: &Photo, (width, height): (i32, i32)) -> Op
 }
 unsafe fn make(store: &[u16], photo: &Photo) -> Result<Kept, Error> {
     let opened = cell::open(photo.file(), SMALL_SIDE)?;
-    let picture = opened.picture;
+    keep_small(store, photo, &opened.picture, opened.real, |path, data| save(path, data, false));
+    Ok((opened.picture, opened.real))
+}
+/// Legt ein neues Vorschaubild in den Vorrat.
+unsafe fn keep_small(store: &[u16], photo: &Photo, picture: &Picture, real: (u32, u32), save: impl FnOnce(&[u16], &[u8]) -> bool) {
     if let Some(data) = mediathek::write::jpeg(&picture.pixels, picture.width, picture.height, 85) {
         let mut all = photo.changed.to_le_bytes().to_vec();
-        all.extend([opened.real.0, opened.real.1, data.len() as u32].into_iter().flat_map(u32::to_le_bytes));
+        all.extend([real.0, real.1, data.len() as u32].into_iter().flat_map(u32::to_le_bytes));
         all.extend(data);
-        save(&small_name(store, photo.id), &all, false);
+        save(&small_name(store, photo.id), &all);
     }
-    Ok((picture, opened.real))
 }
 pub unsafe fn forget_small(store: &[u16], id: u32) {
     DeleteFileW(ended(&small_name(store, id)).as_ptr());

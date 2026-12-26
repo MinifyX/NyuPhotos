@@ -492,6 +492,13 @@ mod tests {
             assert_eq!(format!("{verb} {}", path.split('?').next().unwrap()), allowed);
         }
         assert_eq!(ways.len(), allowed.len());
+        // Und nirgends sonst entsteht eine Anfrage.
+        let sources = [include_str!("../../fotos/src/main.rs"), include_str!("../../fotos/src/work.rs"), include_str!("../../fotos/src/cell.rs"), include_str!("../../fotos/src/net.rs"),
+            include_str!("../../fotos/src/remote.rs")];
+        assert_eq!(sources.iter().map(|source| source.matches("WinHttpOpenRequest(").count()).sum::<usize>(), 2, "einmal eingebunden, einmal benutzt");
+        for word in ["PUT", "PATCH", "DELETE", "multipart", "WinHttpAddRequestHeaders", "WinHttpWriteData"] {
+            assert!(!sources.iter().any(|source| source.contains(word)), "{word}");
+        }
     }
     /// Fremder Text steht nur in Anführungszeichen, und die Frage bleibt JSON.
     #[test]

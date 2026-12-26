@@ -595,9 +595,13 @@ impl State {
         }
     }
     pub fn letter(&mut self, c: char) {
+        self.letters([c]);
+    }
+    /// Mehrere auf einmal, gesucht wird danach nur einmal.
+    pub fn letters(&mut self, all: impl IntoIterator<Item = char>) {
         let search = self.is_search();
         if let Some(field) = self.line() {
-            field.put(c);
+            all.into_iter().for_each(|c| field.put(c));
             if search {
                 self.searched();
             }
@@ -617,7 +621,7 @@ impl State {
     fn is_search(&self) -> bool {
         self.typing && self.ask.is_none() && self.viewer.is_none()
     }
-    fn is_login(&self) -> bool {
+    pub fn is_login(&self) -> bool {
         self.ask == Some(Ask::Immich) && !self.connecting && matches!(self.focus, Some(Act::Address | Act::Secret))
     }
     fn searched(&mut self) {
@@ -990,7 +994,7 @@ impl State {
     }
     /// Hier ist danach nichts mehr von Immich, dort ändert sich nichts.
     pub fn disconnect(&mut self) {
-        (self.remote, self.link, self.can_look) = (Remote::default(), Link::None, false);
+        (self.remote, self.link, self.can_look) = (self.remote.emptied(), Link::None, false);
         self.server.clear();
         self.found.clear();
         self.faces.clear();
