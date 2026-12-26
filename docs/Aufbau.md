@@ -44,6 +44,7 @@ Dieses Crate kennt weder Fenster noch Dateien. Es bekommt Eingaben, Zeit und Bil
 | `remote.rs` | Immich in eigenen Threads: verbinden, abgleichen, suchen, Bilder holen und behalten |
 | `net.rs` | die einzige Stelle mit Netz, über WinHTTP |
 | `secret.rs` | Adresse und Schlüssel, verschlüsselt mit DPAPI |
+| `late.rs` | lädt WinHTTP und DPAPI erst, wenn jemand sie braucht |
 | `probe.rs` | prüft die Abschottung von innen, nur im Prüfbau |
 | `build.rs` | erzeugt beim Bauen Symbol, Angaben zur Fassung und Manifest |
 
@@ -80,7 +81,7 @@ Beide sind gleich abgeschottet:
 - Sie laufen auf der niedrigen Stufe von Windows, ohne Sonderrechte und in einem AppContainer ohne Fähigkeiten. Der sperrt auch das Netz, denn dort zählt der Zugang allein nicht.
 - Sie entstehen gleich in einem Job. Er begrenzt Speicher und Zeit, verbietet weitere Prozesse und beendet sie zusammen mit der App.
 
-Mit einem solchen Zugang ließe sich nicht einmal eine Bibliothek von Windows laden. Deshalb startet der Prozess angehalten, und sein erster Thread trägt beim Laden einen etwas stärkeren Zugang. Den legt er ab, bevor er das erste Byte einer Datei liest, prüft das Ergebnis und meldet sich erst dann bereit. Klappt etwas davon nicht, gibt es kein Bild. Einen schwächeren Ersatzweg gibt es nicht. Was der Prozess danach braucht, muss also schon beim Start geladen sein.
+Mit einem solchen Zugang ließe sich nicht einmal eine Bibliothek von Windows laden. Deshalb startet der Prozess angehalten, und sein erster Thread trägt beim Laden einen etwas stärkeren Zugang. Den legt er ab, bevor er das erste Byte einer Datei liest, prüft das Ergebnis und meldet sich erst dann bereit. Klappt etwas davon nicht, gibt es kein Bild. Einen schwächeren Ersatzweg gibt es nicht. Was der Prozess danach braucht, muss also schon beim Start geladen sein. Umgekehrt darf das Programm nur Bibliotheken fest einbinden, die Windows für alle Prozesse bereithält, sonst startet dieser nicht und kein Bild entsteht. Alles andere lädt `late.rs`, ein Test achtet darauf.
 
 Stürzt er ab, hängt er oder antwortet er Unsinn, fehlt nur dieses eine Bild oder seine Angaben. Seine Antwort prüft die App, bevor sie sie benutzt. Im Fenster selbst werden nur die Vorschaubilder entpackt, die die App geschrieben hat.
 
@@ -123,10 +124,10 @@ Regeln dabei:
 
 - Weiterleitungen nimmt die App nicht mit, sonst bekäme ein anderer Server den Schlüssel. Fehler im Zertifikat beenden die Anfrage.
 - Verschlüsselt geht es über den Proxy, den Windows vorgibt. Unverschlüsselt immer geradewegs zum Server, sonst läse ein Proxy den Schlüssel mit.
-- Jede Anfrage hat Zeitgrenzen. Kommen nach einer halben Minute im Schnitt weniger als 16 KB in der Sekunde an, bricht die App ab.
+- Jede Anfrage hat Zeitgrenzen. Kommen nach einer halben Minute im Schnitt weniger als 16 KB in der Sekunde an, bricht die App ab. Beim Trennen enden laufende Anfragen sofort. Dafür läuft WinHTTP asynchron.
 - Was der Server schickt, gilt als feindlich. Größe, Tiefe und Anzahl sind begrenzt, Namen werden gesäubert. Dateien im Zwischenspeicher heißen nie so, wie der Server es will. Bilder entpackt nur der abgeschottete Prozess.
 - Als gelöscht gilt ein Bild erst, wenn der Server seine ganze Zeitleiste genannt hat und es nicht dabei war.
-- Gleiche Bilder erkennt die App an der SHA-1 des Inhalts. Sie rechnet sie nur für Dateien, deren Größe zu einem Bild bei Immich passt.
+- Gleiche Bilder erkennt die App an der SHA-1 des Inhalts. Sie rechnet sie nur für Dateien, deren Größe zu einem Bild bei Immich passt. Dateien, die nur in der Cloud liegen, lässt sie dabei aus, sonst lüde sie sie herunter.
 
 Wie andere freie Programme Immich anbinden, stand Pate: [ImmichFrame](https://github.com/immichFrame/ImmichFrame) nennt für den Schlüssel nur die nötigen Rechte und verlangt die in Immich bearbeitete Fassung eines Bildes (`edited=true`). [Immich Kiosk](https://github.com/damongolding/immich-kiosk) bricht Abfragen mit Zeitgrenzen ab. Code stammt aus keinem davon.
 

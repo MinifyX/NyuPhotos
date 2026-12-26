@@ -16,6 +16,8 @@ Nein. Ins Netz geht sie nur, wenn du Immich verbindest, und dann nur zu der Adre
 
 Beide Dateien sind dann nicht Byte für Byte gleich. Das passiert, wenn ein Programm sie neu gespeichert oder verkleinert hat. Direkt nach dem Verbinden kann es auch daran liegen, dass die App deine Fotos noch vergleicht.
 
+Liegt deine Datei nur online bei OneDrive, vergleicht die App sie nicht, weil sie sie dafür herunterladen müsste.
+
 Liegt das Bild bei Immich in einer externen Bibliothek, bleibt es immer doppelt. Immich nennt dort keine Prüfsumme des Inhalts. Nach dem Namen geht die App nicht, sonst würde sie verschiedene Bilder verwechseln.
 
 ## Warum fehlt eine Person, die ich in Immich sehe?
