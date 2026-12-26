@@ -510,10 +510,19 @@ mod tests {
         assert!(ways[10..].iter().all(|way| way.path().ends_with("edited=true")));
         // Und nirgends sonst entsteht eine Anfrage.
         let sources = [include_str!("../../fotos/src/main.rs"), include_str!("../../fotos/src/work.rs"), include_str!("../../fotos/src/cell.rs"), include_str!("../../fotos/src/net.rs"),
-            include_str!("../../fotos/src/remote.rs")];
+            include_str!("../../fotos/src/remote.rs"), include_str!("../../fotos/src/late.rs")];
         assert_eq!(sources.iter().map(|source| source.matches("WinHttpOpenRequest(").count()).sum::<usize>(), 2, "einmal eingebunden, einmal benutzt");
         for word in ["PUT", "PATCH", "DELETE", "multipart", "WinHttpAddRequestHeaders", "WinHttpWriteData"] {
             assert!(!sources.iter().any(|source| source.contains(word)), "{word}");
+        }
+    }
+    /// Was fest eingebunden ist, lädt auch der abgeschottete Prozess. Er bekommt nur, was Windows für alle bereithält, sonst entsteht kein Bild.
+    #[test]
+    fn few_libraries() {
+        let sources = [include_str!("../../fotos/src/main.rs"), include_str!("../../fotos/src/work.rs"), include_str!("../../fotos/src/cell.rs"), include_str!("../../fotos/src/net.rs"),
+            include_str!("../../fotos/src/remote.rs"), include_str!("../../fotos/src/secret.rs"), include_str!("../../fotos/src/late.rs")];
+        for name in sources.iter().flat_map(|source| source.split("#[link(name = \"").skip(1)).map(|rest| rest.split('"').next().unwrap()) {
+            assert!(["kernel32", "user32", "gdi32", "shell32", "ole32", "advapi32"].contains(&name), "{name} gehört in late!");
         }
     }
     /// Fremder Text steht nur in Anführungszeichen, und die Frage bleibt JSON.

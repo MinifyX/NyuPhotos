@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Adresse und Schlüssel von Immich auf der Platte. Windows verschlüsselt beides so, dass nur dieser Benutzer auf diesem PC es wieder lesen kann.
-use crate::work::{load, save};
+use crate::{late::late, work::{load, save}};
 use alloc::{string::ToString, vec::Vec};
 use core::ptr::{null, null_mut};
 use mediathek::immich::{wipe, Address, Secret};
@@ -10,11 +10,9 @@ struct Blob {
     size: u32,
     data: *mut u8,
 }
-#[bridge::import]
-#[link(name = "crypt32", kind = "raw-dylib")]
-extern "system" {
-    fn CryptProtectData(data: *const Blob, about: *const u16, more: *const Blob, _: u64, _: u64, flags: u32, out: *mut Blob) -> i32;
-    fn CryptUnprotectData(data: *const Blob, about: *mut *mut u16, more: *const Blob, _: u64, _: u64, flags: u32, out: *mut Blob) -> i32;
+late! { "crypt32.dll";
+    fn CryptProtectData(data: *const Blob, about: *const u16, more: *const Blob, none: u64, ask: u64, flags: u32, out: *mut Blob) -> i32;
+    fn CryptUnprotectData(data: *const Blob, about: *mut *mut u16, more: *const Blob, none: u64, ask: u64, flags: u32, out: *mut Blob) -> i32;
 }
 #[bridge::import]
 #[link(name = "kernel32", kind = "raw-dylib")]

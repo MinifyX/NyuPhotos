@@ -2,21 +2,20 @@
 //! Die einzige Stelle mit Netz. Gefragt wird nur, was `mediathek::immich::Way` kennt, und nur bei der eingetragenen Adresse. Verschlüsselung und
 //! Zertifikate prüft Windows, ein schlechtes Zertifikat beendet die Anfrage. Weiterleitungen nimmt hier niemand mit: Der Schlüssel ginge mit.
 use alloc::{format, vec::Vec};
+use crate::late::late;
 use client::{kernel32::GetTickCount64, last_error};
 use core::{ptr::{null, null_mut}, sync::atomic::{AtomicBool, Ordering::SeqCst}};
 use gui::wide;
 use mediathek::immich::{is_too_slow, wipe, Address, Fail, Net, Secret, Verb, Way};
 
-#[bridge::import]
-#[link(name = "winhttp", kind = "raw-dylib")]
-extern "system" {
+late! { "winhttp.dll";
     fn WinHttpOpen(agent: *const u16, access: u32, proxy: *const u16, bypass: *const u16, flags: u32) -> u64;
-    fn WinHttpConnect(session: u64, server: *const u16, port: u16, _: u32) -> u64;
+    fn WinHttpConnect(session: u64, server: *const u16, port: u16, none: u32) -> u64;
     fn WinHttpOpenRequest(line: u64, verb: *const u16, path: *const u16, version: *const u16, from: *const u16, types: *const *const u16, flags: u32) -> u64;
     fn WinHttpSetOption(handle: u64, option: u32, value: *const u32, size: u32) -> i32;
     fn WinHttpSetTimeouts(handle: u64, find: i32, connect: i32, send: i32, receive: i32) -> i32;
     fn WinHttpSendRequest(request: u64, heads: *const u16, long: u32, body: *const u8, size: u32, whole: u32, context: usize) -> i32;
-    fn WinHttpReceiveResponse(request: u64, _: u64) -> i32;
+    fn WinHttpReceiveResponse(request: u64, none: u64) -> i32;
     fn WinHttpQueryHeaders(request: u64, what: u32, name: *const u16, value: *mut u32, size: *mut u32, index: *mut u32) -> i32;
     fn WinHttpQueryDataAvailable(request: u64, size: *mut u32) -> i32;
     fn WinHttpReadData(request: u64, data: *mut u8, size: u32, read: *mut u32) -> i32;
