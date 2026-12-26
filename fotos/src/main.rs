@@ -255,7 +255,9 @@ impl App {
     unsafe fn destroy(&mut self, ids: &[u32]) -> usize {
         ids.iter().filter(|&&id| {
             let Some(photo) = self.state.library.get(id).filter(|photo| matches!(photo.place, Where::Bin(..))) else { return false };
-            let failed = work::exists(photo.file()) && papierkorb::find(photo.file()).is_none_or(|item| item.destroy().is_err());
+            // Fehlt das Laufwerk, läge die Datei danach weiter in dessen Papierkorb, ohne dass jemand davon wüsste.
+            let failed = !work::has_drive(photo.file())
+                || work::exists(photo.file()) && papierkorb::find(photo.file()).is_none_or(|item| item.destroy().is_err());
             if !failed {
                 self.state.library.forget(id);
                 self.state.thumbs.remove(&id);
@@ -270,16 +272,15 @@ impl App {
         self.state.library.left_bin(&scan.left);
         self.state.away.clear();
         self.state.others = scan.others;
-        for (at, (folder, seen, whole, here)) in scan.folders.into_iter().enumerate() {
-            // Zwischendurch kann der Benutzer einen Ordner herausgenommen haben.
-            if self.state.library.folders.get(at) != Some(&folder) {
-                continue;
-            }
-            self.state.library.merge(&folder, seen, whole);
-            if !here {
+        // Zwischendurch kann der Benutzer einen Ordner herausgenommen haben.
+        let folders = &self.state.library.folders;
+        let looks: Vec<_> = scan.folders.into_iter().enumerate().filter(|(at, look)| folders.get(*at) == Some(&look.folder)).map(|(at, look)| {
+            if !look.here {
                 self.state.away.insert(at);
             }
-        }
+            look
+        }).collect();
+        self.state.library.merge_all(looks);
         // Weder im Papierkorb noch an seiner Stelle: Jemand hat ihn geleert.
         for id in scan.left {
             if self.state.library.get(id).is_some_and(|photo| photo.place == Where::Missing) {

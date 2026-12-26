@@ -90,10 +90,12 @@ unsafe fn job() -> Option<u64> {
     }
     good.then_some(job)
 }
-/// Beendet den Prozess, wenn er zu lange braucht. Dann endet auch das Lesen seiner Antwort.
-unsafe fn limit(job: u64, process: u64) {
+/// Beendet den Prozess, wenn er zu lange braucht. Dann endet auch das Lesen seiner Antwort. Lässt sich die Grenze nicht setzen, liefert
+/// das falsch, und niemand darf auf die Antwort warten.
+unsafe fn limit(job: u64, process: u64) -> bool {
     let (mut own_job, mut own) = (0, 0);
-    if DuplicateHandle(u64::MAX, job, u64::MAX, &mut own_job, 0, 0, 2) != 0 && DuplicateHandle(u64::MAX, process, u64::MAX, &mut own, 0, 0, 2) != 0 {
+    let good = DuplicateHandle(u64::MAX, job, u64::MAX, &mut own_job, 0, 0, 2) != 0 && DuplicateHandle(u64::MAX, process, u64::MAX, &mut own, 0, 0, 2) != 0;
+    if good {
         crate::work::spawn(move || {
             if WaitForSingleObject(own, PATIENCE) != 0 {
                 TerminateJobObject(own_job, 1);
@@ -101,7 +103,10 @@ unsafe fn limit(job: u64, process: u64) {
             CloseHandle(own);
             CloseHandle(own_job);
         });
+    } else if own_job != 0 {
+        CloseHandle(own_job);
     }
+    good
 }
 /// Entpackt ein Bild so klein, dass es in dieses Quadrat passt, mit 0 in voller Größe.
 pub unsafe fn open(path: &[u16], side: u32) -> Result<Opened, Error> {
@@ -128,14 +133,15 @@ pub unsafe fn open(path: &[u16], side: u32) -> Result<Opened, Error> {
         CloseHandle(read);
         return Err(Error::Away);
     };
-    limit(job, process);
-    let answer = receive(read, if side == 0 { MOST_SIDE } else { side });
+    let limited = limit(job, process);
+    let answer = if limited { receive(read, if side == 0 { MOST_SIDE } else { side }) } else { None };
     CloseHandle(process);
     // Schließt den Job und beendet damit alles, was noch läuft.
     TerminateJobObject(job, 1);
     CloseHandle(job);
     CloseHandle(read);
-    answer.ok_or(Error::Broken)
+    // Ohne Grenze wurde nichts gelesen, das sagt nichts über das Bild.
+    answer.ok_or(if limited { Error::Broken } else { Error::Away })
 }
 unsafe fn start(program: &[u16], side: u32, file: u64, write: u64) -> Option<(u64, u64)> {
     let mut line = gui::wide(&alloc::format!("Fotos /entpacken {side}"));
