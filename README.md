@@ -20,7 +20,7 @@ cargo build --release -p fotos --target x86_64-pc-windows-msvc
 makensis -DFASSUNG=0.1.0 installer/setup.nsi
 ```
 
-Das Setup liegt danach in `ausgabe`. Der gemeinsame Unterbau kommt aus [NyuKit](https://github.com/MinifyX/NyuKit). AVIF entpackt [heifer-av1-dec](fremd/README.md), der einzige Quelltext aus fremder Hand.
+Das Setup liegt danach in `ausgabe`. Der gemeinsame Unterbau kommt aus [NyuKit](https://github.com/MinifyX/NyuKit). AVIF entpackt [heifer-av1-dec](fremd/heifer-av1-dec/HERKUNFT.md), der einzige Quelltext aus fremder Hand.
 
 ## Mitmachen
 

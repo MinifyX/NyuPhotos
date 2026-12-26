@@ -11,5 +11,5 @@ doctest = false
 grafik = { workspace = true }
 bilder = { workspace = true }
 ordner = { workspace = true }
-# Quelltext aus fremder Hand, siehe fremd/README.md
+# Quelltext aus fremder Hand, siehe fremd/heifer-av1-dec/HERKUNFT.md
 heifer-av1-dec = { path = "../fremd/heifer-av1-dec", default-features = false }
