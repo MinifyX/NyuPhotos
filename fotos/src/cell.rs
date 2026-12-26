@@ -19,7 +19,7 @@ use papierkorb::ended;
 
 /// So lange darf ein Bild dauern.
 const PATIENCE: u64 = 60_000;
-const MOST_BYTES: u64 = 256 << 20;
+pub const MOST_BYTES: u64 = 256 << 20;
 /// Größer wird kein Bild entpackt, weder breit noch hoch.
 const MOST_SIDE: u32 = 16_384;
 const MOST_MEMORY: u64 = 3 << 30;
@@ -241,7 +241,10 @@ unsafe fn is_ready(read: &Owned) -> bool {
 }
 /// Entpackt ein Bild so klein, dass es in dieses Quadrat passt, mit 0 in voller Größe.
 pub unsafe fn open(path: &[u16], side: u32) -> Result<Opened, Error> {
-    let file = CreateFileW(ended(path).as_ptr(), 0x8000_0000, 7, 0, 3, 0, 0);
+    decode(CreateFileW(ended(path).as_ptr(), 0x8000_0000, 7, 0, 3, 0, 0), side)
+}
+/// Dasselbe mit einer schon offenen Datei, die danach zu ist
+pub unsafe fn decode(file: u64, side: u32) -> Result<Opened, Error> {
     if file == NO_HANDLE {
         return Err(Error::Away);
     }

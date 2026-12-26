@@ -196,7 +196,7 @@ pub struct State {
     pub thumbs: BTreeMap<u32, Thumb>,
     /// Es werden noch Ordner gelesen.
     pub busy: bool,
-    /// Es werden noch Maße und Aufnahmezeiten gelesen. Solange fehlen Fotos, von denen beides nicht bekannt ist: Sonst würden sie gleich
+    /// Es werden noch Maße und Aufnahmezeiten gelesen. Solange fehlen Fotos, von denen beides noch kommt (`Photo::is_unread`): Sonst würden sie gleich
     /// wieder an eine andere Stelle springen.
     pub reading: bool,
     /// Ordner, die gerade nicht da sind, zum Beispiel auf einem abgezogenen Stick
@@ -273,7 +273,7 @@ impl State {
     fn belongs(&self, photo: &Photo, place: Place) -> bool {
         match place {
             Place::Deleted => matches!(photo.place, Where::Bin(..)),
-            _ if !self.is_here(photo) || self.reading && !photo.known => false,
+            _ if !self.is_here(photo) || self.reading && photo.is_unread() => false,
             Place::All => true,
             Place::Favorites => self.is_liked(photo),
             Place::Album(id) => self.library.albums.iter().any(|album| album.id == id && album.photos.contains(&photo.id)),
@@ -1100,7 +1100,7 @@ impl State {
             self.notice = format!("„{}“ kann Fotos nicht öffnen", ordner::names::text(ordner::names::name(path)));
             return;
         };
-        self.loose = (LOOSE..).zip(around).map(|(id, seen)| Photo { id, path: seen.path, size: seen.size, changed: seen.changed, taken: seen.local, ..Photo::default() }).collect();
+        self.loose = (LOOSE..).zip(around).map(|(id, seen)| Photo { id, path: seen.path, size: seen.size, changed: seen.changed, taken: seen.local, away: seen.away, ..Photo::default() }).collect();
         self.open(LOOSE + at as u32);
     }
     /// Reihen mit Fotos, die zwischen diesen Höhen der Zeitleiste liegen, wenigstens zum Teil
@@ -1178,7 +1178,7 @@ mod tests {
             let now = time::moment([2026, 12, 26, 12, 0, 0]).unwrap();
             let mut library = Library::default();
             library.add_folder(units(r"C:\Bilder"));
-            let seen = (0..40u64).map(|i| Seen { path: units(&format!(r"C:\Bilder\Bild {i:02}.jpg")), size: 100 + i, changed: i, local: now - (39 - i as i64) * time::DAY }).collect();
+            let seen = (0..40u64).map(|i| Seen { path: units(&format!(r"C:\Bilder\Bild {i:02}.jpg")), size: 100 + i, changed: i, local: now - (39 - i as i64) * time::DAY, away: false }).collect();
             library.merge(&units(r"C:\Bilder"), seen, true);
             let mut window = Window(State::new(library, now), Surface::new(1000, 700, 0).unwrap(), TextCache::new());
             window.0.resize(1000, 700, Scale::ONE);
@@ -1446,7 +1446,7 @@ mod tests {
         window.draw();
         let first = |state: &State| state.wanted()[0].id;
         let id = first(&window.0);
-        let new = Seen { path: units(r"C:\Bilder\neu.jpg"), size: 1, changed: 99, local: window.0.now };
+        let new = Seen { path: units(r"C:\Bilder\neu.jpg"), size: 1, changed: 99, local: window.0.now, away: false };
         window.0.library.merge(&units(r"C:\Bilder"), vec![new], false);
         window.0.refresh();
         assert!(first(&window.0) == id);
@@ -1496,6 +1496,11 @@ mod tests {
             assert!(window.0.list.starts_with(&before) && window.0.list.len() == before.len() + part.len());
             before = window.0.list.clone();
         }
+        // Was nur in der Cloud liegt, ist auch solange zu sehen: Darauf wartet niemand.
+        let photo = window.0.library.get_mut(ids[5]).unwrap();
+        (photo.known, photo.away) = (false, true);
+        window.0.refresh();
+        assert!(window.0.list.len() == 40);
         // Was sich nicht lesen ließ, kommt am Ende trotzdem.
         window.0.library.get_mut(ids[3]).unwrap().known = false;
         window.0.reading = false;
@@ -1517,7 +1522,7 @@ mod tests {
         let mut window = Window::new();
         window.0.show_file(&units(r"c:\bilder\bild 07.JPG"), vec![]);
         assert!(window.0.viewer.as_ref().unwrap().id < LOOSE);
-        let seen = |name: &str| Seen { path: units(&format!(r"E:\{name}")), size: 1, changed: 1, local: 0 };
+        let seen = |name: &str| Seen { path: units(&format!(r"E:\{name}")), size: 1, changed: 1, local: 0, away: false };
         window.0.show_file(&units(r"E:\b.png"), vec![seen("c.jpg"), seen("b.png"), seen("a.jpg"), seen("d.heic")]);
         window.jobs();
         assert!(window.0.loose.len() == 3 && window.0.viewer.as_ref().unwrap().id == LOOSE + 1);

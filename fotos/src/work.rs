@@ -6,7 +6,7 @@ use alloc::{boxed::Box, collections::{BTreeMap, BTreeSet}, format, string::Strin
 use client::{kernel32::*, last_error, Found, Mutex, NO_HANDLE};
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering::SeqCst};
 use grafik::png::Picture;
-use mediathek::{head::{self, Head, Kind}, immich, remote::FAR, state::{amount, long_side}, store, time, Library, Look, Moment, Path, Photo, Recipe, Seen};
+use mediathek::{head::{self, Head, Kind}, immich, remote::{is_elsewhere, FAR}, state::{amount, long_side}, store, time, Library, Look, Moment, Path, Photo, Recipe, Seen};
 use ordner::names::{folded, free, join, name, units};
 use papierkorb::{ended, size_of};
 
@@ -20,6 +20,8 @@ pub const SMALL: u32 = 0x8003;
 pub const LARGE: u32 = 0x8004;
 /// Fertig, dazu ein Satz (`String`)
 pub const DONE: u32 = 0x8005;
+/// Ein geöffnetes Foto kam aus der Cloud (`Fetched`).
+pub const FETCHED: u32 = 0x8007;
 
 const LINK: u32 = 0x400;
 /// Versteckt oder vom System
@@ -139,7 +141,7 @@ unsafe fn walk(folder: &[u16], deep: bool) -> Walk {
                 }
             } else {
                 match head::kind(own) {
-                    Some(Kind::Shown) => walk.seen.push(Seen { path: join(&folder, own), size: size_of(&found), changed: found.written(), local: local(found.written()) }),
+                    Some(Kind::Shown) => walk.seen.push(Seen { path: join(&folder, own), size: size_of(&found), changed: found.written(), local: local(found.written()), away: is_elsewhere(found.attributes) }),
                     Some(Kind::Known) => walk.others += 1,
                     None => {}
                 }
@@ -180,9 +182,29 @@ pub fn scan(window: u64, library: &Library) {
         send(window, SCANNED, Scan { folders, left, others });
     });
 }
-/// Nur die Bytes. Was sie bedeuten, liest `cell::Reader`.
-pub unsafe fn read_head(path: &[u16]) -> Option<Vec<u8>> {
-    let file = CreateFileW(ended(path).as_ptr(), 0x8000_0000, 7, 0, 3, 0, 0);
+/// Liegt der Inhalt dieser Datei nur in der Cloud? Das steht im Ordner, die Datei bleibt dafür zu.
+pub unsafe fn is_away(path: &[u16]) -> bool {
+    // `GetFileAttributesW` verschweigt RECALL_ON_OPEN.
+    let mut found = Found::EMPTY;
+    let search = FindFirstFileW(ended(path).as_ptr(), &mut found);
+    if search == NO_HANDLE {
+        return false;
+    }
+    FindClose(search);
+    is_elsewhere(found.attributes)
+}
+unsafe fn open(path: &[u16]) -> u64 {
+    CreateFileW(ended(path).as_ptr(), 0x8000_0000, 7, 0, 3, 0, 0)
+}
+/// Öffnet eine Datei zum Lesen im Hintergrund, aber nie eine, die nur in der Cloud liegt: Windows lüde sie dabei herunter. Beim Durchsehen
+/// fällt so eine zwar auf, das kann aber schon länger her sein oder erst noch kommen.
+pub unsafe fn open_quiet(path: &[u16]) -> u64 {
+    // FILE_FLAG_OPEN_NO_RECALL, falls sie gerade erst dorthin kam
+    if is_away(path) { NO_HANDLE } else { CreateFileW(ended(path).as_ptr(), 0x8000_0000, 7, 0, 3, 0x10_0000, 0) }
+}
+/// Nur die Bytes. Was sie bedeuten, liest `cell::Reader`. `loads` = der Nutzer will diese Datei, sie darf auch aus der Cloud kommen.
+pub unsafe fn read_head(path: &[u16], loads: bool) -> Option<Vec<u8>> {
+    let file = if loads { open(path) } else { open_quiet(path) };
     if file == NO_HANDLE {
         return None;
     }
@@ -210,13 +232,13 @@ pub fn fill(window: u64, photos: Vec<Photo>) {
         // Das neueste zuerst, so wie sie im Fenster stehen
         let mut photos = photos;
         photos.sort_by_key(|photo| core::cmp::Reverse(photo.taken));
-        let new: Vec<&Photo> = photos.iter().filter(|photo| !photo.known).collect();
+        let new: Vec<&Photo> = photos.iter().filter(|photo| photo.is_unread()).collect();
         let mut reader = Reader::default();
         for (at, part) in new.chunks(50).enumerate() {
             let (mut heads, mut good) = (Heads::new(), true);
             for photo in part {
                 // Was sich gerade nicht öffnen lässt, kommt beim nächsten Durchsehen wieder dran.
-                let Some(data) = read_head(&photo.path) else { continue };
+                let Some(data) = read_head(&photo.path, false) else { continue };
                 let Ok(head) = reader.read(&data) else {
                     good = false;
                     break;
@@ -233,7 +255,7 @@ pub fn fill(window: u64, photos: Vec<Photo>) {
             }
         }
         drop(reader);
-        photos.retain(|photo| !photo.broken);
+        photos.retain(|photo| !photo.broken && !photo.away);
         photos.reverse();
         let mut desk = DESK.lock();
         if TURN.load(SeqCst) == turn {
@@ -253,6 +275,12 @@ pub struct Order {
     pub grey: bool,
     /// Gesetzt, wenn es bei Immich liegt
     pub key: Option<immich::Key>,
+}
+impl Order {
+    /// Lässt es sich aus der Datei auf diesem PC machen? Liegt ihr Inhalt nur in der Cloud, erst wenn jemand das Foto öffnet.
+    fn is_makeable(&self) -> bool {
+        self.key.is_none() && !self.photo.away
+    }
 }
 /// Was an Vorschaubildern zu tun ist. Drei Gruppen von Threads arbeiten daran: Die einen holen Fertiges aus dem Vorrat, das dauert nur
 /// wenige Millisekunden. Die anderen lassen neue entstehen, die dritten holen neue von Immich. So muss Fertiges nie auf Neues warten und
@@ -299,7 +327,7 @@ impl Desk {
     }
     /// Das nächste neue und ob es nur für den Vorrat ist
     fn next_make(&mut self, workers: usize) -> Option<(Photo, bool)> {
-        let open = self.plan.iter().filter(|order| order.key.is_none()).map(|order| &order.photo).find(|photo| self.missing.contains(&photo.id) && !self.active.contains(&photo.id));
+        let open = self.plan.iter().filter(|order| order.is_makeable()).map(|order| &order.photo).find(|photo| self.missing.contains(&photo.id) && !self.active.contains(&photo.id));
         if let Some(photo) = open {
             // Auch ein riesiges Bild kommt dran, sobald die anderen fertig sind.
             return self.has_room(photo).then(|| (photo.clone(), false));
@@ -379,7 +407,8 @@ fn staff() {
         let fetches = if desk.line.is_some() { far.min(MOST_FETCHERS.saturating_sub(desk.fetchers)) } else { 0 };
         let looks = unknown.len().min(workers.saturating_sub(desk.lookers));
         let stock = desk.stock.len().min((workers / 2).max(1).saturating_sub(desk.stocking));
-        let makes = (missing.len() - far + stock).min(workers.saturating_sub(desk.makers));
+        let local = missing.iter().filter(|order| order.is_makeable()).count();
+        let makes = (local + stock).min(workers.saturating_sub(desk.makers));
         desk.lookers += looks;
         desk.makers += makes;
         desk.fetchers += fetches;
@@ -445,7 +474,7 @@ unsafe fn produce(workers: usize) {
             if stocks {
                 DESK.lock().missing.insert(photo.id);
             }
-            deliver(&photo, make(&store, &photo));
+            deliver(&photo, make(&store, &photo, false));
         }
         {
             let mut desk = DESK.lock();
@@ -565,8 +594,9 @@ unsafe fn small(store: &[u16], photo: &Photo, (width, height): (i32, i32)) -> Op
     let least = if photo.recipe.is_plain() { long_side(real, width, height) } else { SMALL_SIDE };
     Some((grafik::jpeg::read_at_least(&data[SMALL_HEAD..], SMALL_SIDE, least)?.0, real))
 }
-unsafe fn make(store: &[u16], photo: &Photo) -> Result<Kept, Error> {
-    let opened = cell::open(photo.file(), SMALL_SIDE)?;
+/// `loads` wie bei `read_head`
+unsafe fn make(store: &[u16], photo: &Photo, loads: bool) -> Result<Kept, Error> {
+    let opened = cell::decode(if loads { open(photo.file()) } else { open_quiet(photo.file()) }, SMALL_SIDE)?;
     keep_small(store, photo, &opened.picture, opened.real, |path, data| save(path, data, false));
     Ok((opened.picture, opened.real))
 }
@@ -598,31 +628,73 @@ pub struct Large {
     pub picture: Option<Picture>,
     pub real: (u32, u32),
 }
+/// Nummer und Stand eines Fotos, das aus der Cloud kam, und seine Aufnahmedaten, wenn sie noch fehlten
+pub type Fetched = (u32, u64, Option<Option<Head>>);
+/// Dieses Foto ist gerade geöffnet.
+static OPENED: AtomicU32 = AtomicU32::new(0);
+
+/// Holt den Inhalt einer Datei aus der Cloud, solange `go_on` gilt, und sieht ihn nicht an. Der abgeschottete Prozess bekäme ihn über sein
+/// Handle zwar auch, hätte dafür aber nur seine Minute. Ein langsames Netz sähe dann aus wie ein kaputtes Bild.
+unsafe fn download(path: &[u16], go_on: impl Fn() -> bool) -> bool {
+    let (file, mut size) = (open(path), 0);
+    if file == NO_HANDLE {
+        return false;
+    }
+    let (mut block, mut count) = (alloc::vec![0u8; 1 << 20], 1);
+    // Was zu groß ist, zeigt „Fotos“ ohnehin nicht.
+    let mut good = GetFileSizeEx(file, &mut size) != 0 && size <= cell::MOST_BYTES;
+    while good && count > 0 {
+        good = go_on() && ReadFile(file, block.as_mut_ptr(), block.len() as u32, &mut count, 0) != 0;
+    }
+    CloseHandle(file);
+    good
+}
+/// Öffnet ein Foto für das Fenster. Nur hier und beim Speichern einer Kopie kommt eins aus der Cloud.
 pub fn ask_large(window: u64, photo: &Photo, side: u32, full: bool) {
-    let (id, path) = (photo.id, photo.file().clone());
+    let (id, photo) = (photo.id, photo.clone());
+    OPENED.store(id, SeqCst);
     spawn(move || unsafe {
-        let large = match cell::open(&path, if full { 0 } else { side }) {
-            Ok(opened) => Large { id, full, picture: Some(opened.picture), real: opened.real },
-            Err(_) => Large { id, full, picture: None, real: (0, 0) },
-        };
-        send(window, LARGE, large);
+        let away = is_away(photo.file());
+        let is_open = || OPENED.load(SeqCst) == id;
+        let here = !away || download(photo.file(), is_open);
+        if !here && !is_open() {
+            // Inzwischen ist ein anderes offen.
+            return;
+        }
+        let opened = if here { cell::open(photo.file(), if full { 0 } else { side }).ok() } else { None };
+        let good = opened.is_some();
+        send(window, LARGE, opened.map_or(Large { id, full, picture: None, real: (0, 0) }, |opened| Large { id, full, picture: Some(opened.picture), real: opened.real }));
+        // Jetzt ist der Inhalt da, also auch gleich das Vorschaubild und die Aufnahmedaten, nicht erst beim nächsten Durchsehen.
+        if away && good && id < FAR {
+            let store = DESK.lock().store.clone();
+            if make(&store, &photo, true).is_ok() {
+                DESK.lock().missing.remove(&id);
+            }
+            let head = if photo.known { None } else { read_head(photo.file(), true).and_then(|data| Reader::default().read(&data).ok()) };
+            send::<Fetched>(window, FETCHED, (id, photo.changed, head));
+        }
     });
 }
 /// Schreibt die bearbeitete Fassung in voller Größe als neue Datei.
 pub fn save_copy(window: u64, photo: &Photo, target: Path) {
     let photo = photo.clone();
     spawn(move || unsafe {
-        let ready = cell::open(photo.file(), 0).ok().map(|opened| photo.recipe.apply(&opened.picture, true));
+        // Seit dem Öffnen kann jemand den Platz wieder freigegeben haben.
+        let here = !is_away(photo.file()) || download(photo.file(), || true);
+        let ready = here.then(|| cell::open(photo.file(), 0).ok()).flatten().map(|opened| photo.recipe.apply(&opened.picture, true));
         let data = ready.and_then(|ready| mediathek::write::jpeg(&ready.pixels, ready.width, ready.height, 92));
         let good = data.is_some_and(|data| save(&target, &mediathek::write::with_time(data, photo.taken), true));
         let own = ordner::names::text(name(&target));
         send(window, DONE, if good { format!("Gespeichert als „{own}“") } else { String::from("Die Kopie ließ sich nicht speichern") });
     });
 }
-/// Haben beide Dateien denselben Inhalt?
-unsafe fn same_file(a: &[u16], b: &[u16]) -> bool {
-    let open = |path: &[u16]| CreateFileW(ended(path).as_ptr(), 0x8000_0000, 7, 0, 3, 0, 0);
-    let (first, second) = (open(a), open(b));
+/// Hat die Datei aus der Mediathek denselben Inhalt wie die neue? Beide sind gleich groß. Liegt sie nur in der Cloud, zählt statt des Inhalts,
+/// ob sie zur selben Zeit geändert wurde, wie in `Library::merge_all`: Beim Importieren bleibt diese Zeit gleich.
+unsafe fn same_file((own, changed): &(Path, u64), new: &Seen) -> bool {
+    if is_away(own) {
+        return *changed == new.changed;
+    }
+    let (first, second) = (open_quiet(own), open(&new.path));
     let (mut one, mut two) = (alloc::vec![0u8; 1 << 16], alloc::vec![0u8; 1 << 16]);
     let mut same = first != NO_HANDLE && second != NO_HANDLE;
     while same {
@@ -641,24 +713,24 @@ unsafe fn same_file(a: &[u16], b: &[u16]) -> bool {
 /// Kopiert alle Bilder aus `from` in die Mediathek, nach Monaten geordnet. Was es dort schon gibt, bleibt aus.
 pub fn import(window: u64, from: Path, library: &Library) {
     let target = library.folders[0].clone();
-    let mut known: BTreeMap<u64, Vec<Path>> = BTreeMap::new();
-    library.photos.iter().filter(|photo| photo.place == mediathek::Where::Here).for_each(|photo| known.entry(photo.size).or_default().push(photo.path.clone()));
+    let mut known: BTreeMap<u64, Vec<(Path, u64)>> = BTreeMap::new();
+    library.photos.iter().filter(|photo| photo.place == mediathek::Where::Here).for_each(|photo| known.entry(photo.size).or_default().push((photo.path.clone(), photo.changed)));
     spawn(move || unsafe {
         let found = walk(&from, true);
         let (mut new, mut old, mut bad, mut folders, mut reader) = (0, 0, 0, BTreeSet::new(), Reader::default());
         for seen in &found.seen {
-            if known.get(&seen.size).is_some_and(|all| all.iter().any(|path| same_file(path, &seen.path))) {
+            if known.get(&seen.size).is_some_and(|all| all.iter().any(|own| same_file(own, seen))) {
                 old += 1;
                 continue;
             }
-            let taken = read_head(&seen.path).and_then(|data| reader.read(&data).ok()?).and_then(|head| head.taken).unwrap_or(seen.local);
+            let taken = read_head(&seen.path, true).and_then(|data| reader.read(&data).ok()?).and_then(|head| head.taken).unwrap_or(seen.local);
             let folder = join(&target, &units(&time::folder(taken)));
             if folders.insert(folded(&folder)) {
                 CreateDirectoryW(ended(&folder).as_ptr(), 0);
             }
             match copy(&seen.path, &folder) {
                 Some(path) => {
-                    known.entry(seen.size).or_default().push(path);
+                    known.entry(seen.size).or_default().push((path, seen.changed));
                     new += 1;
                 }
                 None => bad += 1,

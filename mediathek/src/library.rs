@@ -38,8 +38,14 @@ pub struct Photo {
     pub recipe: Recipe,
     /// In welchem Ordner der Mediathek es liegt, siehe `Library::settle`. Steht nicht in der Datei.
     pub home: Option<usize>,
+    /// Der Inhalt liegt nur in der Cloud, etwa bei OneDrive: Stand vom letzten Durchsehen, siehe `remote::is_elsewhere`. Steht nicht in der Datei.
+    pub away: bool,
 }
 impl Photo {
+    /// Maße und Aufnahmezeit sind noch zu lesen. Was nur in der Cloud liegt, wartet darauf nicht: Es zu lesen hieße, es herunterzuladen.
+    pub fn is_unread(&self) -> bool {
+        !self.known && !self.away && self.place == Where::Here && self.home.is_some()
+    }
     /// Wo die Datei gerade liegt
     pub fn file(&self) -> &Path {
         if let Where::Bin(now, _) = &self.place { now } else { &self.path }
@@ -66,6 +72,8 @@ pub struct Seen {
     pub changed: u64,
     /// Dasselbe in Ortszeit
     pub local: Moment,
+    /// Der Inhalt liegt nur in der Cloud.
+    pub away: bool,
 }
 /// Was in einem Ordner der Mediathek zu finden war
 pub struct Look {
@@ -155,12 +163,14 @@ impl Library {
             match found.remove(&folded(&photo.path)) {
                 Some(seen) => {
                     changed |= photo.place != Where::Here;
-                    photo.place = Where::Here;
+                    (photo.place, photo.away) = (Where::Here, seen.away);
                     if (photo.size, photo.changed) != (seen.size, seen.changed) {
                         (photo.size, photo.changed, photo.taken) = (seen.size, seen.changed, seen.local);
                         (photo.width, photo.height, photo.known, photo.broken) = (0, 0, false, false);
                         changed = true;
                     }
+                    // Ein abgebrochener Download sagt nichts über das Bild. Ist die Datei wieder da, zeigt es sich neu.
+                    photo.broken &= !seen.away;
                 }
                 None if complete => missing.push(at),
                 None if !here => {
@@ -188,18 +198,18 @@ impl Library {
                 if let Some(&[at]) = unplugged.get(rest).map(Vec::as_slice).filter(|all| all.iter().all(|&at| (self.photos[at].size, self.photos[at].changed) == key)) {
                     // Jeden Eintrag nur einmal, auch wenn zwei neue Laufwerke dasselbe Bild haben.
                     unplugged.remove(rest);
-                    (self.photos[at].path, self.photos[at].place) = (seen.path, Where::Here);
+                    (self.photos[at].path, self.photos[at].place, self.photos[at].away) = (seen.path, Where::Here, seen.away);
                     continue;
                 }
             }
             if let (Some([at]), Some(1)) = (gone.get(&key).map(Vec::as_slice), twins.get(&key)) {
                 let photo = &mut self.photos[*at];
-                (photo.path, photo.place) = (seen.path, Where::Here);
+                (photo.path, photo.place, photo.away) = (seen.path, Where::Here, seen.away);
                 missing.retain(|other| other != at);
                 continue;
             }
             let id = self.number();
-            self.photos.push(Photo { id, path: seen.path, size: seen.size, changed: seen.changed, taken: seen.local, ..Photo::default() });
+            self.photos.push(Photo { id, path: seen.path, size: seen.size, changed: seen.changed, taken: seen.local, away: seen.away, ..Photo::default() });
         }
         for at in missing {
             changed |= self.photos[at].place != Where::Missing;
@@ -265,7 +275,7 @@ mod tests {
     use ordner::names::units;
 
     fn seen(path: &str, size: u64, changed: u64) -> Seen {
-        Seen { path: units(path), size, changed, local: changed as i64 }
+        Seen { path: units(path), size, changed, local: changed as i64, away: false }
     }
     fn filled() -> Library {
         let mut library = Library::default();
@@ -353,6 +363,32 @@ mod tests {
         // Eine Antwort zum alten Stand zählt nicht mehr.
         library.learn(id, 1, Some(Head { width: 40, height: 30, taken: Some(500) }));
         assert!(!library.get(id).unwrap().known);
+    }
+    /// Was nur in der Cloud liegt, steht mit dem Datum der Datei da, gilt nie als kaputt und wird erst gelesen, wenn es hier ist.
+    #[test]
+    fn cloud_files_wait_for_nobody() {
+        let mut library = filled();
+        let look = |away| vec![Seen { away, ..seen(r"C:\Bilder\a.jpg", 10, 1) }];
+        let id = at(&library, r"C:\Bilder\a.jpg").id;
+        assert!(library.get(id).unwrap().is_unread());
+        library.get_mut(id).unwrap().broken = true;
+        library.merge(&units(r"C:\Bilder"), look(true), false);
+        let photo = library.get(id).unwrap();
+        assert!(photo.away && !photo.is_unread() && !photo.known && !photo.broken && photo.taken == 1 && photo.place == Where::Here);
+        // Heruntergeladen ändert sich weder Größe noch Zeit. Ab jetzt wird sie gelesen wie jede andere.
+        library.merge(&units(r"C:\Bilder"), look(false), false);
+        assert!(library.get(id).unwrap().is_unread());
+        library.learn(id, 1, Some(Head { width: 40, height: 30, taken: Some(500) }));
+        // Gibt jemand den Platz wieder frei, bleibt bekannt, was schon gelesen ist.
+        library.merge(&units(r"C:\Bilder"), look(true), false);
+        let photo = library.get(id).unwrap();
+        assert!(photo.away && photo.known && photo.taken == 500 && photo.width == 40);
+        // Auch neu und verschoben
+        let other = |path, away| vec![Seen { away, ..seen(path, 77, 7) }];
+        library.merge(&units(r"C:\Bilder"), other(r"C:\Bilder\neu.jpg", true), false);
+        assert!(at(&library, r"C:\Bilder\neu.jpg").away);
+        library.merge(&units(r"C:\Bilder"), other(r"C:\Bilder\Garten\neu.jpg", false), true);
+        assert!(at(&library, r"C:\Bilder\Garten\neu.jpg").is_unread());
     }
     #[test]
     fn bin_and_folders() {

@@ -67,6 +67,16 @@ JPEG entpackt der Prozess für Vorschaubilder gleich verkleinert (`jpeg::read_at
 
 Vorschaubilder von Immich holen höchstens vier weitere Threads. Sie nehmen denen für Fotos auf dem PC keinen Platz weg. Hängt der Server, warten nur sie.
 
+### Dateien, die nur in der Cloud liegen
+
+Gibt OneDrive den Platz einer Datei frei, steht sie weiter im Ordner. Wer sie liest, lädt sie herunter. Deshalb liest die App solche Dateien im Hintergrund nie, weder für Aufnahmedaten noch für Vorschaubilder oder die Suche nach gleichen Bildern:
+
+- Beim Durchsehen nennt der Ordner die Merkmale jeder Datei. `is_elsewhere` erkennt daran, was nur in der Cloud liegt, und `Photo::away` merkt es sich bis zum nächsten Mal.
+- Solche Fotos stehen mit dem Datum der Datei in der Zeitleiste. Ein vorhandenes Vorschaubild gilt weiter, sonst ist nur das Zeichen für ein Bild zu sehen.
+- Jedes Lesen im Hintergrund geht durch `open_quiet` in `work.rs`. Das sieht direkt vorher noch einmal nach, denn Platz freigeben kann jemand jederzeit.
+- Geladen wird, wenn jemand das Foto öffnet, eine Kopie speichert oder die Datei importiert. Beim Öffnen holt das Fensterprogramm den Inhalt in einem Thread, ohne ihn auszuwerten. Danach entstehen Vorschaubild und Aufnahmedaten. Blättert jemand weiter, bricht es ab.
+- Beim Import vergleicht die App neue Bilder mit gleich großen aus der Mediathek. Liegen die nur in der Cloud, zählt statt des Inhalts die Zeit der letzten Änderung.
+
 ### Bilder in einem eigenen Prozess
 
 Bilder kommen von überall her und können kaputt oder böswillig sein. Deshalb wertet das Fenster fremde Bilddateien nie selbst aus, auch nicht ihre Maße und die Aufnahmezeit. Dafür startet die App sich noch einmal:

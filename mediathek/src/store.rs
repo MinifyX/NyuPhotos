@@ -130,7 +130,7 @@ pub fn read(data: &[u8]) -> Found {
                 2 => Where::Bin(from.path()?, from.full()? as i64),
                 _ => return None,
             };
-            Some(Photo { id, path, size, changed, taken, width, height, known: flags & 1 != 0, broken: flags & 2 != 0, favorite: flags & 4 != 0, place, recipe, home: None })
+            Some(Photo { id, path, size, changed, taken, width, height, known: flags & 1 != 0, broken: flags & 2 != 0, favorite: flags & 4 != 0, place, recipe, home: None, away: false })
         })?;
         let good = photos.windows(2).all(|two| two[0].id < two[1].id) && photos.last().is_none_or(|last| last.id < next) && albums.iter().all(|album| album.id < next);
         good.then_some(Found::Good(turn, Library { photos, albums, folders, next }))

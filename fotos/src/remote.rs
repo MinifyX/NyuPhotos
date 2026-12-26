@@ -2,13 +2,13 @@
 //! Was „Fotos“ mit Immich tut, solange das Fenster offen ist: verbinden, abgleichen, suchen, Bilder holen und behalten. Alles davon läuft in
 //! eigenen Threads und liest beim Server nur, dafür sorgt `mediathek::immich`. Hier liegt es im Ordner `Immich` neben der Mediathek, und
 //! verschwindet mit dem Trennen.
-use crate::{cell, net::{self, Line}, secret, work::{self, exists, load, save, send, spawn, try_spawn, Kept, Large, SMALL_SIDE}, App};
+use crate::{cell, net::{self, Line}, secret, work::{self, exists, load, open_quiet, save, send, spawn, try_spawn, Kept, Large, SMALL_SIDE}, App};
 use alloc::{collections::BTreeSet, format, string::{String, ToString}, sync::Arc, vec::Vec};
 use client::{kernel32::*, Found, Mutex, NO_HANDLE};
 use core::{cell::Cell, sync::atomic::{AtomicU32, Ordering::SeqCst}};
 use grafik::png::Picture;
 use gui::{KillTimer, SetTimer};
-use mediathek::{field::Field, immich::{hits, Address, Fail, Key, Net, Secret, Way, Which}, people, remote::{is_elsewhere, pages, sync, News, Remote, FAR}, sha1::Sha1, state::Link, Path, Photo};
+use mediathek::{field::Field, immich::{hits, Address, Fail, Key, Net, Secret, Way, Which}, people, remote::{pages, sync, News, Remote, FAR}, sha1::Sha1, state::Link, Path, Photo};
 use ordner::names::{join, units};
 use papierkorb::{ended, size_of};
 
@@ -190,18 +190,7 @@ unsafe fn open_kept(line: Option<&Line>, turn: u32, path: &[u16], way: &Way, sid
 }
 /// Liegt eine Datei nur in der Cloud, bleibt sie dort. Dann ist das Bild eben zweimal zu sehen.
 unsafe fn sum_of(path: &[u16], turn: u32) -> Option<[u8; 20]> {
-    // `GetFileAttributesW` verschweigt RECALL_ON_OPEN.
-    let mut found = Found::EMPTY;
-    let search = FindFirstFileW(ended(path).as_ptr(), &mut found);
-    if search == NO_HANDLE {
-        return None;
-    }
-    FindClose(search);
-    if is_elsewhere(found.attributes) {
-        return None;
-    }
-    // FILE_FLAG_OPEN_NO_RECALL, falls sie gerade erst dorthin kam
-    let file = CreateFileW(ended(path).as_ptr(), 0x8000_0000, 7, 0, 3, 0x10_0000, 0);
+    let file = open_quiet(path);
     if file == NO_HANDLE {
         return None;
     }
