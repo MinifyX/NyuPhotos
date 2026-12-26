@@ -157,6 +157,38 @@ fn main() {
     state.act(Act::Back, false);
     state.act(Act::Place(Place::People), false);
     shot(&mut state, "18-personen");
+    state.act(Act::Place(Place::Albums), false);
+    shot(&mut state, "22-wenige-alben");
+    let few = state.library.albums.clone();
+    for i in 0..500 {
+        let id = state.library.number();
+        let name = if i % 7 == 3 { format!("Familientreffen mit allen Großeltern, Tanten und Onkeln am Bodensee {i}") } else { format!("{} {}", names[i % names.len()], 1990 + i / names.len()) };
+        let photos = if i % 11 == 10 { Default::default() } else { state.library.photos.iter().map(|photo| photo.id).skip(i % 30).take(1 + i % 9).collect() };
+        state.library.albums.push(Album { id, name, photos });
+    }
+    state.library.albums.sort_by_key(|album| album.name.to_lowercase());
+    state.refresh();
+    (state.focus, state.keys) = (None, true);
+    [40, 40, 39].iter().for_each(|&key| { state.key(key, false, false); });
+    shot(&mut state, "23-viele-alben");
+    state.key(35, false, false);
+    shot(&mut state, "24-ganz-unten");
+    let deep = state.library.albums[300].id;
+    state.act(Act::Shelf(Place::Album(deep)), false);
+    shot(&mut state, "25-offenes-album");
+    state.act(Act::Pick(state.list[0]), false);
+    state.act(Act::ToAlbum, false);
+    state.wheel(-6000, 500, 300);
+    state.key(40, false, false);
+    shot(&mut state, "26-zu-einem-von-vielen");
+    state.act(Act::No, false);
+    state.act(Act::Place(Place::Albums), false);
+    state.act(Act::Search, false);
+    write(&mut state, "tanten");
+    state.resize(scale.to(820), scale.to(520), scale);
+    shot(&mut state, "27-alben-schmal");
+    state.resize(scale.to(1120), scale.to(760), scale);
+    state.library.albums = few;
     state.act(Act::Place(Place::Immich), false);
     state.act(Act::Search, false);
     write(&mut state, "möwen");

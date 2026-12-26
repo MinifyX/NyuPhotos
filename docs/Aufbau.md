@@ -28,7 +28,7 @@ Dieses Crate kennt weder Fenster noch Dateien. Es bekommt Eingaben, Zeit und Bil
 | `write.rs` | schreibt JPEG |
 | `immich.rs` | Adresse, Schlüssel, alle erlaubten Anfragen an Immich und das Lesen der Antworten |
 | `remote.rs` | was bei Immich liegt: Verzeichnis, Abgleich und das Erkennen gleicher Bilder |
-| `connect.rs`, `people.rs` | die Fenster zum Verbinden und die Seite „Personen“ |
+| `connect.rs`, `people.rs`, `albums.rs` | die Fenster zum Verbinden und die Seiten „Personen“ und „Alle Alben“ |
 | `json.rs`, `sha1.rs` | JSON lesen und Prüfsummen rechnen |
 | `time.rs`, `field.rs` | Kalender und Textfeld |
 

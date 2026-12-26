@@ -120,6 +120,15 @@ fn main() {
     println!("Verzeichnis: {:.1} MB", data.len() as f64 / 1e6);
     timed("Verzeichnis lesen", || Remote::read(&data)).expect("lesbar");
     scroll(&mut state, "Rollen mit Immich");
+    for i in 0..500 {
+        let id = state.library.number();
+        let photos = state.library.photos.iter().map(|photo| photo.id).skip(i * 17 % local.max(1)).take(200).collect();
+        state.library.albums.push(Album { id, name: format!("Mein Album {i}"), photos });
+    }
+    timed("Zeitleiste ordnen mit 500 Alben mehr", || state.refresh());
+    timed("„Alle Alben“ öffnen", || state.act(Act::Place(Place::Albums), false));
+    scroll(&mut state, "Rollen in „Alle Alben“");
+    state.act(Act::Place(Place::All), false);
     state.typing = true;
     timed("Ein Buchstabe in der Suche", || state.letter('h'));
 }
