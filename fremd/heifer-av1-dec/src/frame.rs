@@ -3,6 +3,8 @@
 //! A still image is one key frame (or, rarely, an intra-only frame). Layered images add inter
 //! frames, whose headers depend on the headers saved in the eight reference slots.
 
+use alloc::vec::Vec;
+
 use crate::Error;
 use crate::bits::BitReader;
 use crate::obu::{Obu, ObuType};

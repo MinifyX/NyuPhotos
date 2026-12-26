@@ -6,7 +6,12 @@
 //! fits. The filter taps are all even, so half of each is enough and 8-bit samples are filtered in
 //! 16 bits.
 
+use alloc::vec::Vec;
+
 use std::ops::Range;
+#[cfg(not(feature = "std"))]
+use core::cell::OnceCell as OnceLock;
+#[cfg(feature = "std")]
 use std::sync::OnceLock;
 
 use crate::decode::SamplePlanes;

@@ -417,8 +417,8 @@ const fn pack<const N: usize>(from: &[[[[[u16; 5]; N]; 2]; 5]; 4]) -> [[[[Cdf4; 
 
 impl Cdfs {
     /// The default CDFs; the coefficient CDFs are those of quantizer context `q_ctx` (0 to 3).
-    pub fn new(q_ctx: usize) -> Box<Self> {
-        Box::new(Self {
+    pub fn new(q_ctx: usize) -> alloc::boxed::Box<Self> {
+        alloc::boxed::Box::new(Self {
             intra_frame_y_mode: DEFAULT_INTRA_FRAME_Y_MODE_CDF,
             y_mode: DEFAULT_Y_MODE_CDF,
             uv_mode_cfl_not_allowed: DEFAULT_UV_MODE_CFL_NOT_ALLOWED_CDF,

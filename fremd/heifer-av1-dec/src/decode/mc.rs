@@ -1,8 +1,6 @@
 //! Inter prediction (§7.11.3): motion vector scaling, translation and warp filters, compound
 //! masks, inter-intra blending and overlapped motion compensation.
 
-use std::sync::OnceLock;
-
 use super::inter::*;
 use super::*;
 use crate::frame::relative_dist;
@@ -492,31 +490,42 @@ fn master_masks() -> &'static [[[u8; 64]; 64]; 6] {
     const OBLIQUE63: usize = 3;
     const OBLIQUE117: usize = 4;
     const OBLIQUE153: usize = 5;
-    static MASKS: OnceLock<Box<[[[u8; 64]; 64]; 6]>> = OnceLock::new();
-    MASKS.get_or_init(|| {
-        let mut m = Box::new([[[0u8; 64]; 64]; 6]);
-        let at = |t: &[u8; 64], i: isize| t[i.clamp(0, 63) as usize];
-        for j in 0..64 {
+    const fn at(t: &[u8; 64], i: isize) -> u8 {
+        t[if i < 0 { 0 } else if i > 63 { 63 } else { i as usize }]
+    }
+    // At compile time: a value made once at run time takes `std`.
+    static MASKS: [[[u8; 64]; 64]; 6] = {
+        let mut m = [[[0u8; 64]; 64]; 6];
+        let mut j = 0;
+        while j < 64 {
             let mut shift = 16;
-            for i in (0..64).step_by(2) {
+            let mut i = 0;
+            while i < 64 {
                 m[OBLIQUE63][i][j] = at(&WEDGE_MASTER_OBLIQUE_EVEN, j as isize - shift);
                 shift -= 1;
                 m[OBLIQUE63][i + 1][j] = at(&WEDGE_MASTER_OBLIQUE_ODD, j as isize - shift);
                 m[VERTICAL][i][j] = WEDGE_MASTER_VERTICAL[j];
                 m[VERTICAL][i + 1][j] = WEDGE_MASTER_VERTICAL[j];
+                i += 2;
             }
+            j += 1;
         }
-        for i in 0..64 {
-            for j in 0..64 {
+        let mut i = 0;
+        while i < 64 {
+            let mut j = 0;
+            while j < 64 {
                 let msk = m[OBLIQUE63][i][j];
                 m[OBLIQUE27][j][i] = msk;
                 m[OBLIQUE117][i][63 - j] = 64 - msk;
                 m[OBLIQUE153][63 - j][i] = 64 - msk;
                 m[HORIZONTAL][j][i] = m[VERTICAL][i][j];
+                j += 1;
             }
+            i += 1;
         }
         m
-    })
+    };
+    &MASKS
 }
 
 /// `WedgeMasks[ size ][ sign ][ index ]`.

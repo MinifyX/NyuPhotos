@@ -62,6 +62,11 @@ path = "tests/error_resilient.rs"
 name = "superres"
 path = "tests/superres.rs"
 
+[features]
+default = ["std"]
+# The threads. Without it, the crate needs only `core` and `alloc`.
+std = []
+
 [dependencies]
 
 [dev-dependencies.heifer-isobmff]

@@ -7,6 +7,16 @@
 
 // The stable API. The modules hidden below are internal: they stay public because `heifer` and the
 // fuzz targets use them, but they may change in any release (see "Stability" in the README).
+#![cfg_attr(not(feature = "std"), no_std)]
+// What only the threads use.
+#![cfg_attr(not(feature = "std"), allow(dead_code, unused_variables))]
+
+#[macro_use]
+extern crate alloc;
+// Without `std`, the paths `std::…` of the modules mean `core`.
+#[cfg(not(feature = "std"))]
+extern crate core as std;
+
 pub mod decode;
 mod film_grain;
 #[doc(hidden)]

@@ -4,9 +4,17 @@
 //! (`filter`).
 
 use std::any::Any;
+#[cfg(not(feature = "std"))]
+use core::cell::OnceCell as OnceLock;
+#[cfg(feature = "std")]
 use std::collections::VecDeque;
 use std::ops::Range;
-use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
+#[cfg(feature = "std")]
+use std::sync::{Condvar, Mutex, OnceLock, PoisonError};
+
+use alloc::boxed::Box;
+use alloc::sync::Arc;
+use alloc::vec::Vec;
 
 use crate::Error;
 use crate::cdf_tables::Cdfs;
@@ -20,16 +28,20 @@ use crate::symbol::{Cdf4, SymbolDecoder};
 use crate::tile::{CodedFrame, Tile};
 use crate::transform::{self, DCT_DCT, IDTX};
 
+#[cfg(feature = "std")]
 mod ahead;
 #[doc(hidden)]
 pub mod filter;
 mod inter;
 mod mc;
 mod paint;
+#[cfg(feature = "std")]
 mod still;
 
 use inter::{MvStack, NONE};
-use paint::{Batch, Cfl, Intra, Op, Painter, Queue, Residual};
+#[cfg(feature = "std")]
+use paint::Batch;
+use paint::{Cfl, Intra, Op, Painter, Queue, Residual};
 
 /// A decoded picture.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -270,6 +282,7 @@ impl Decoder {
 
     /// Decodes tiles and runs the loop filters on up to `threads` threads; `0` uses all available cores. The
     /// pictures are the same with any number of threads.
+    #[cfg(feature = "std")]
     pub fn with_threads(mut self, threads: usize) -> Self {
         self.threads = if threads == 0 {
             std::thread::available_parallelism().map_or(1, |n| n.get())
@@ -299,11 +312,14 @@ impl Decoder {
         frame: &CodedFrame<'_>,
     ) -> Result<Option<NativePicture>, Error> {
         let fh = &frame.header;
-        let threads = ahead::threads(frame, self.threads);
-        if threads > 1 && !fh.is_intra() && fh.show_existing_frame.is_none() {
-            let mut shown = None;
-            self.decode_on(threads, 1, std::slice::from_ref(frame), |p| shown = p)?;
-            return Ok(shown);
+        #[cfg(feature = "std")]
+        {
+            let threads = ahead::threads(frame, self.threads);
+            if threads > 1 && !fh.is_intra() && fh.show_existing_frame.is_none() {
+                let mut shown = None;
+                self.decode_on(threads, 1, std::slice::from_ref(frame), |p| shown = p)?;
+                return Ok(shown);
+            }
         }
         self.references.enter(frame);
         let mut own = None;
@@ -665,9 +681,12 @@ fn decode_coded_typed<S: Sample>(
     spare: &mut Spare,
 ) -> Result<NativePicture, Error> {
     let fh = &frame.header;
-    let count = still::threads(frame, threads);
-    if count > 1 {
-        return still::decode::<S>(frame, slots, count, max_pixels, out);
+    #[cfg(feature = "std")]
+    {
+        let count = still::threads(frame, threads);
+        if count > 1 {
+            return still::decode::<S>(frame, slots, count, max_pixels, out);
+        }
     }
     let info = &fh.tile_info;
     if frame.tiles.len() != info.rows as usize * info.cols as usize {

@@ -3,6 +3,8 @@
 //! [`frames`] walks the OBUs of an item, keeps the sequence header, reads each frame header and
 //! cuts the tile groups into tiles. Each tile is coded with its own symbol decoder.
 
+use alloc::vec::Vec;
+
 use crate::Error;
 use crate::bits::BitReader;
 use crate::frame::{FrameHeader, RefHeaders};

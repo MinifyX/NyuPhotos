@@ -5,6 +5,9 @@
 //! reads only the luma rows of that stripe, which are blended last. The rows that overlap the
 //! stripe above come from its random numbers, not from its samples.
 
+use alloc::boxed::Box;
+use alloc::vec::Vec;
+
 use crate::frame::FilmGrain;
 use crate::predict::Sample;
 use crate::spec_tables::GAUSSIAN_SEQUENCE;

@@ -2,6 +2,9 @@
 //! above and to its left. Also the block inter prediction of §7.11.3.4, which intra block copy
 //! uses on the frame being decoded.
 
+use alloc::boxed::Box;
+use alloc::vec::Vec;
+
 use std::ops::{Add, BitAnd, BitOr, Mul, Not, Shr};
 
 use crate::decode::filter::store_square;

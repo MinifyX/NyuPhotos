@@ -4,6 +4,10 @@
 mod directions;
 mod upscale;
 
+use alloc::boxed::Box;
+use alloc::vec::Vec;
+
+#[cfg(feature = "std")]
 use std::sync::{Mutex, PoisonError};
 
 use self::directions::Directions;
@@ -1405,7 +1409,14 @@ impl<S: Sample> FrameState<'_, S> {
     }
 }
 
+/// Runs `f` on every job, one after the other.
+#[cfg(not(feature = "std"))]
+pub fn run<T>(jobs: Vec<T>, _threads: usize, f: impl Fn(T)) {
+    jobs.into_iter().for_each(f);
+}
+
 /// Runs `f` on every job, on up to `threads` threads that each take the next one.
+#[cfg(feature = "std")]
 pub fn run<T: Send>(mut jobs: Vec<T>, threads: usize, f: impl Fn(T) + Sync) {
     let count = threads.min(jobs.len());
     if count <= 1 {

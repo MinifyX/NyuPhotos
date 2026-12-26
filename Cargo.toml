@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = ["mediathek", "fotos"]
+exclude = ["fremd"]
 
 [workspace.package]
 version = "0.1.0"

@@ -4,6 +4,8 @@
 //! picture size, bit depth, chroma subsampling, colour description and which coding tools may be
 //! used. Timing and decoder model fields are read but not kept: a still image does not need them.
 
+use alloc::vec::Vec;
+
 use crate::Error;
 use crate::bits::BitReader;
 
