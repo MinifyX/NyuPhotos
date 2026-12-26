@@ -77,6 +77,13 @@ impl Fail {
             _ => Fail::Server(status),
         })
     }
+    /// Die ersten beiden Fragen beantwortet jedes Immich, auch ohne Schlüssel. Wer das nicht tut, ist keines.
+    pub fn before_key(self) -> Fail {
+        match self {
+            Fail::Missing | Fail::Key | Fail::Rights(_) | Fail::Answer => Fail::Strange,
+            other => other,
+        }
+    }
 }
 
 /// Der Schlüssel. Er steht nie in einer Meldung und verschwindet aus dem Speicher, sobald ihn niemand mehr braucht.
@@ -600,6 +607,8 @@ mod tests {
         assert_eq!(check_rights(br#"{"permissions":["asset.read","asset.view","album.read","asset.download"]}"#), Err(Fail::Rights(vec!["person.read"])));
         assert!(Fail::Rights(vec!["a", "b"]).text().contains("fehlen die Rechte a, b"));
         assert!(Fail::of(200).is_none() && Fail::of(302) == Some(Fail::Moved) && Fail::of(401) == Some(Fail::Key) && Fail::of(502) == Some(Fail::Server(502)));
+        // Ein fremder Server
+        assert!([401, 403, 404, 405].iter().all(|&status| Fail::of(status).unwrap().before_key() == Fail::Strange) && Fail::Certificate.before_key() == Fail::Certificate);
     }
     #[test]
     fn secrets() {
