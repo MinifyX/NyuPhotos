@@ -1257,6 +1257,115 @@ mod tests {
         });
         assert_eq!(window.0.list, [id]);
     }
+    /// Vier Bilder bei Immich: Das erste ist dasselbe wie das älteste hier, das letzte ist ein Video.
+    fn with_immich() -> Window {
+        use crate::{immich::{Entry, Listed}, remote::{Kind, News}};
+        let mut window = Window::new();
+        let now = window.0.now;
+        let all: Vec<_> = (0..4u8).map(|i| Entry { key: [i; 16], sum: [i; 20], name: format!("IMG {i}.heic"), taken: now - i64::from(i) * time::DAY, updated: 1, size: 100, width: 40, height: 30,
+            video: (i == 3).then_some(42_000), favorite: i == 1, spot: "Husum".into(), look: 1, people: vec![] }).collect();
+        window.0.connected(&Address::read("immich.example.com").unwrap(), true);
+        let album = Listed { key: [9; 16], name: "Nordsee".into(), stamp: (1, 2) };
+        let first = window.0.library.photos[0].clone();
+        window.0.remote.sums.insert(first.id, (first.changed, [0; 20]));
+        for news in [News::Groups(Kind::Album, vec![album]), News::Pictures(all, true), News::Members([9; 16], (1, 2), vec![[0; 16], [2; 16]])] {
+            window.0.remote.apply(news);
+        }
+        window.0.remote_changed();
+        window.jobs();
+        window
+    }
+    #[test]
+    fn connecting() {
+        let mut window = Window::new();
+        window.click(Act::Source);
+        window.click(Act::AddImmich);
+        let write = |window: &mut Window, text: &str| text.chars().for_each(|c| window.0.letter(c));
+        write(&mut window, "kein server");
+        window.click(Act::Secret);
+        write(&mut window, "nurzumtesten");
+        window.click(Act::Yes);
+        assert!(window.0.wrong == Some(Fail::Address) && window.0.focus == Some(Act::Address) && window.jobs().is_empty());
+        window.0.address = Field::wide("http://immich.example.com", 300, false);
+        window.click(Act::Yes);
+        // Ohne Verschlüsselung geht nichts hinaus, bevor der Hinweis zu lesen war.
+        assert!(window.0.wrong == Some(Fail::Plain) && window.jobs().is_empty());
+        // Eine andere Adresse braucht einen neuen Hinweis.
+        window.0.focus = Some(Act::Address);
+        write(&mut window, "/fotos");
+        window.click(Act::Yes);
+        assert!(window.0.wrong == Some(Fail::Plain) && window.jobs().is_empty());
+        window.click(Act::Yes);
+        assert_eq!(window.jobs(), [Job::Connect(true)]);
+        window.0.refused(Fail::Key);
+        assert!(window.0.focus == Some(Act::Secret) && !window.0.secret.is_empty());
+        window.click(Act::No);
+        assert!(window.0.secret.is_empty() && !window.0.connecting && window.0.wrong.is_none());
+        // Kommt die Absage erst nach dem Abbrechen, stört sie nicht mehr.
+        window.0.refused(Fail::Away);
+        assert!(window.0.wrong.is_none() && window.0.ask.is_none());
+    }
+    #[test]
+    fn immich_is_only_shown() {
+        let mut window = with_immich();
+        assert!(window.0.list.len() == 43 && window.0.count(Place::Immich) == 4);
+        let far: Vec<u32> = window.0.list.iter().copied().filter(|&id| id >= FAR).collect();
+        assert_eq!(far.len(), 3);
+        assert!(window.0.far(window.0.library.photos[0].id).is_some());
+        window.0.act(Act::Pick(far[0]), false);
+        window.0.key(u32::from(b'A'), true, false);
+        assert!(window.0.chosen.iter().all(|&id| id < FAR));
+        window.0.act(Act::Unpick, false);
+        window.0.open(far[0]);
+        window.jobs();
+        for act in [Act::Delete, Act::Like, Act::Edit, Act::ToAlbum] {
+            window.draw();
+            assert!(window.0.area(act).is_none(), "{act:?} ist zu sehen");
+            window.0.act(act, false);
+        }
+        for key in [46, u32::from(b'F'), u32::from(b'E')] {
+            window.0.key(key, false, false);
+        }
+        assert!(window.0.ask.is_none() && window.0.viewer.as_ref().unwrap().draft.is_none() && window.jobs().iter().all(|job| matches!(job, Job::Load(..))));
+        window.0.act(Act::Back, false);
+        // Im Album stehen sein eigenes Bild und die Datei hier, die dasselbe Bild ist.
+        let album = window.0.remote.groups[0].id;
+        window.click(Act::Place(Place::Group(album)));
+        assert!(window.0.list.len() == 2 && window.0.list.iter().filter(|&&id| id < FAR).count() == 1);
+    }
+    #[test]
+    fn immich_goes_away() {
+        let mut window = with_immich();
+        window.0.link = Link::Bad(Fail::Away);
+        window.0.refresh();
+        // Nichts gilt als gelöscht.
+        assert_eq!(window.0.list.len(), 43);
+        window.click(Act::Place(Place::Immich));
+        assert!(window.0.list.len() == 4 && window.0.trouble() == Some(&Fail::Away));
+        window.click(Act::Retry);
+        assert_eq!(window.jobs(), [Job::Sync]);
+        window.0.act(Act::DropImmich, false);
+        window.click(Act::Yes);
+        assert!(window.jobs().contains(&Job::Disconnect));
+        assert!(window.0.place == Place::All && window.0.list.len() == 40 && window.0.remote.photos.is_empty() && window.0.server.is_empty());
+    }
+    #[test]
+    fn searching_with_immich() {
+        let mut window = with_immich();
+        window.0.typing = true;
+        "husum".chars().for_each(|c| window.0.letter(c));
+        assert_eq!(window.0.list.len(), 4);
+        assert_eq!(window.jobs().last(), Some(&Job::Look("husum".into())));
+        window.0.act(Act::Clear, false);
+        window.0.typing = true;
+        "boot".chars().for_each(|c| window.0.letter(c));
+        assert!(window.0.list.is_empty());
+        // Die Antwort auf eine frühere Frage zählt nicht.
+        window.0.looked("boo", &[[2; 16]]);
+        assert!(window.0.list.is_empty());
+        window.0.looked("boot", &[[2; 16], [77; 16]]);
+        assert_eq!(window.0.list.len(), 1);
+    }
     #[test]
     fn editing_is_only_a_draft() {
         let mut window = Window::new();
