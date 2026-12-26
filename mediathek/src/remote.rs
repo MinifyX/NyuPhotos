@@ -379,11 +379,24 @@ pub fn sync(net: &mut impl Net, known: Known, now: Moment, tell: &mut impl FnMut
     Ok(())
 }
 
+/// Liegt der Inhalt dieser Datei nur in der Cloud, etwa bei OneDrive? Wer sie liest, lädt sie herunter. Das zeigen drei Merkmale: OFFLINE,
+/// RECALL_ON_OPEN und RECALL_ON_DATA_ACCESS.
+pub fn is_elsewhere(attributes: u32) -> bool {
+    attributes & (0x1000 | 0x4_0000 | 0x40_0000) != 0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use alloc::{format, string::ToString, vec};
 
+    #[test]
+    fn cloud_files() {
+        // Gewöhnlich, schreibgeschützt, immer auf diesem Gerät behalten (PINNED)
+        assert!([0x20, 0x21, 0x8_0020].iter().all(|&here| !is_elsewhere(here)));
+        // So zeigt OneDrive eine Datei, die nur online liegt.
+        assert!([0x1020, 0x4_0020, 0x40_0020, 0x50_1620].iter().all(|&away| is_elsewhere(away)));
+    }
     /// Ein nachgebauter Server: Nummer des Bilds, zuletzt geändert, in der Zeitleiste
     struct Server { pictures: Vec<(u8, i64, bool)>, album: Vec<u8>, asked: Vec<Way>, fails_after: usize }
     fn id(number: u8) -> String {
