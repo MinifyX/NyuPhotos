@@ -23,7 +23,7 @@ fn main() {
         let place = i % pictures.len();
         let folder = if i % 5 == 4 { r"E:\Kamera" } else { r"C:\Benutzer\Nutzer\Bilder" };
         let local = now - (ago[place] + (i / pictures.len()) as i64 * 60) * time::DAY - i as i64 * 600;
-        Seen { path: units(&format!(r"{folder}\{} {i}.jpg", names[place % names.len()])), size: 2_100_000 + i as u64 * 7000, changed: i as u64, local }
+        Seen { path: units(&format!(r"{folder}\{} {i}.jpg", names[place % names.len()])), size: 2_100_000 + i as u64 * 7000, changed: i as u64, local, away: false }
     }).collect::<Vec<_>>();
     for folder in library.folders.clone() {
         library.merge(&folder, seen.iter().filter(|seen| ordner::names::inside(&folder, &seen.path)).cloned().collect(), true);

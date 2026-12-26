@@ -24,7 +24,7 @@ use gui::{high, low, wide, *};
 use mediathek::{immich, remote::FAR, state::{amount, Job, State, Thumb}, view, Library, Path, Where};
 use ordner::names::{join, text, units};
 use papierkorb::ended;
-use work::{Heads, Large, Opening, Order, Scan, Small, Store};
+use work::{Fetched, Heads, Large, Opening, Order, Scan, Small, Store};
 
 #[bridge::import]
 #[link(name = "user32", kind = "raw-dylib")]
@@ -315,7 +315,7 @@ impl App {
         self.failed.clear();
         self.hash(window);
         self.state.busy = false;
-        self.state.reading = self.state.library.photos.iter().any(|photo| !photo.known && photo.place == Where::Here && photo.home.is_some());
+        self.state.reading = self.state.library.photos.iter().any(|photo| photo.is_unread());
         self.state.moved();
         let photos: Vec<_> = self.state.library.photos.iter().filter(|photo| photo.place == Where::Here && photo.home.is_some()).cloned().collect();
         self.state.busy = self.state.reading;
@@ -579,6 +579,18 @@ unsafe extern "system" fn proc(window: u64, message: u32, first: u64, second: i6
                 app.touch(window);
             }
         }
+        work::FETCHED => {
+            let (id, changed, head): Fetched = take(second);
+            if let Some(head) = head {
+                app.state.library.learn(id, changed, head);
+            }
+            if let Some(photo) = app.state.library.get_mut(id) {
+                photo.away = false;
+            }
+            app.failed.remove(&id);
+            app.touch(window);
+            app.state.refresh();
+        }
         work::DONE => {
             app.state.notice = take(second);
             app.scan(window);
@@ -602,8 +614,9 @@ unsafe fn rest_of_line() -> String {
         None => line.split_once(' ').map_or("", |parts| parts.1).trim().into(),
     }
 }
-unsafe fn open(wanted: &str) -> u32 {
-    let (class, name) = (wide(CLASS), wide(NAME));
+/// `test` = andere Ordner statt „Bilder“ und dem für die Mediathek, nur im Prüfbau
+unsafe fn open(wanted: &str, test: Option<[Path; 2]>) -> u32 {
+    let (class, name) = (wide(if test.is_some() { "NyuFotosPruefung" } else { CLASS }), wide(NAME));
     let other = FindWindowW(class.as_ptr(), null());
     if other != 0 {
         let wanted = units(&if wanted.is_empty() { String::new() } else { text(&full(&units(wanted.trim_matches('"')))) });
@@ -616,7 +629,7 @@ unsafe fn open(wanted: &str) -> u32 {
         return 0;
     }
     OleInitialize(0);
-    let (pictures, own) = (known_folder(PICTURES), known_folder(LOCAL));
+    let [pictures, own] = test.unwrap_or_else(|| [known_folder(PICTURES), known_folder(LOCAL)]);
     if pictures.is_empty() || own.is_empty() {
         tell(0, "Der Ordner „Bilder“ ließ sich nicht finden.");
         return 1;
@@ -693,7 +706,7 @@ unsafe extern "system" fn start(_peb: u64) -> u32 {
     if let Some(code) = probe::run(&line) {
         ExitProcess(code);
     }
-    let code = cell::run(&line).unwrap_or_else(|| open(&line));
+    let code = cell::run(&line).unwrap_or_else(|| open(&line, None));
     // Threads, die noch rechnen, enden damit.
     ExitProcess(code)
 }

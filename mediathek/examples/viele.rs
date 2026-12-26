@@ -65,7 +65,7 @@ fn main() {
     let now = FIRST + (far as i64 + 100) * 9000;
     let mut library = Library::default();
     library.add_folder(units(r"C:\Bilder"));
-    let seen = (0..local).map(|i| Seen { path: units(&format!(r"C:\Bilder\IMG_{i:05}.jpg")), size: 1_000_000 + i as u64, changed: i as u64, local: FIRST + i as i64 * 9000 }).collect();
+    let seen = (0..local).map(|i| Seen { path: units(&format!(r"C:\Bilder\IMG_{i:05}.jpg")), size: 1_000_000 + i as u64, changed: i as u64, local: FIRST + i as i64 * 9000, away: false }).collect();
     library.merge(&units(r"C:\Bilder"), seen, true);
     for photo in &mut library.photos {
         (photo.width, photo.height, photo.known) = (4000, 3000, true);

@@ -5,11 +5,13 @@
 //!   `niedrig` darf auch die niedrige Stufe schreiben. Das Ergebnis steht danach in `zelle.txt`.
 //! - `/pruefe-koepfe ORDNER` liest von allen Dateien dort Maße und Zeit, das Ergebnis steht in `koepfe.txt` daneben.
 //! - `/pruefe-bilder ORDNER` entpackt sie, klein und in voller Größe, Ergebnis in `bilder.txt`.
+//! - `/pruefe-app BILDER ABLAGE` öffnet das gewöhnliche Fenster, aber mit diesen Ordnern statt „Bilder“ und `%LOCALAPPDATA%`.
 use crate::{cell::{self, write_all}, work};
 use alloc::{format, string::String, vec::Vec};
 use client::{kernel32::*, last_error, set_last_error, Found, Startup, Started, NO_HANDLE};
 use core::ptr::null;
 use gui::wide;
+use ordner::names::units;
 
 #[bridge::import]
 #[link(name = "kernel32", kind = "raw-dylib")]
@@ -177,7 +179,7 @@ unsafe fn check_heads(folder: &str) -> Option<()> {
     for name in files(folder) {
         let before = GetTickCount64();
         let path: Vec<u16> = format!(r"{folder}\{name}").encode_utf16().collect();
-        let head = work::read_head(&path).map(|data| reader.read(&data));
+        let head = work::read_head(&path, true).map(|data| reader.read(&data));
         let result = match head {
             None => "nicht zu öffnen".into(),
             Some(Err(_)) => "keine Abschottung".into(),
@@ -214,6 +216,10 @@ pub unsafe fn run(line: &str) -> Option<u32> {
         "/pruefe-zelle" => check_cell(rest),
         "/pruefe-koepfe" => check_heads(rest),
         "/pruefe-bilder" => check_pictures(rest),
+        "/pruefe-app" => {
+            let (pictures, store) = rest.split_once(' ')?;
+            return Some(crate::open("", Some([pictures, store].map(units))));
+        }
         "/pruefe-innen" => inside(rest),
         "/pruefe-nichts" => Some(()),
         "/pruefe-schlaf" => {
