@@ -5,6 +5,7 @@
 use alloc::{vec, vec::Vec};
 use client::{kernel32::*, Mutex, Started, NO_HANDLE};
 use core::{mem::size_of_val, ptr::null};
+use bilder::{tiff, webp};
 use grafik::{jpeg, mix, png, png::Picture};
 use mediathek::{color, head};
 use papierkorb::ended;
@@ -217,7 +218,12 @@ pub unsafe fn serve(side: u32) -> u32 {
     if !read_all(file, &mut data) {
         return 1;
     }
-    let found = if jpeg::is_jpeg(&data) { jpeg::read_up_to(&data, MOST_SIDE) } else { png::read_up_to(&data, MOST_SIDE) };
+    let found = match () {
+        _ if jpeg::is_jpeg(&data) => jpeg::read_up_to(&data, MOST_SIDE),
+        _ if webp::is_webp(&data) => webp::read_up_to(&data, MOST_SIDE),
+        _ if tiff::is_tiff(&data) => tiff::read_up_to(&data, MOST_SIDE),
+        _ => png::read_up_to(&data, MOST_SIDE),
+    };
     let Some(found) = found.filter(|found| found.width > 0 && found.height > 0) else { return 1 };
     let table = head::profile(&data).and_then(|profile| color::Table::new(&profile));
     drop(data);

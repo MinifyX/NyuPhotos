@@ -3,9 +3,16 @@
 //! kommen, also gilt keine Länge darin ungeprüft.
 use crate::{time, Moment};
 use alloc::{vec, vec::Vec};
+use bilder::{tiff, webp};
 
 /// So viel vom Anfang genügt fast immer. Steht die Größe weiter hinten, kommt sie später vom Entpacken.
 pub const MOST: usize = 256 << 10;
+/// TIFF und WebP dürfen ihre Angaben ans Ende schreiben, bis zu dieser Größe wird dafür alles gelesen.
+/// shortcut: In größeren mit Angaben am Ende fehlt die Aufnahmezeit, dann gilt die der Datei. Sonst müsste das Lesen in der Datei springen.
+pub const MOST_WHOLE: usize = 64 << 20;
+pub fn needs_whole(data: &[u8]) -> bool {
+    tiff::is_tiff(data) || webp::is_webp(data)
+}
 
 #[derive(Default, Clone, Copy, PartialEq, Debug)]
 pub struct Head {
@@ -25,8 +32,8 @@ pub fn kind(name: &[u16]) -> Option<Kind> {
     let at = name.iter().rposition(|&unit| unit == u16::from(b'.')).filter(|&at| at > 0)?;
     let ending = ordner::names::text(&name[at + 1..]).to_ascii_lowercase();
     match ending.as_str() {
-        "jpg" | "jpeg" | "jpe" | "jfif" | "png" => Some(Kind::Shown),
-        "webp" | "heic" | "heif" | "avif" | "tif" | "tiff" | "gif" | "bmp" | "jxl" | "dng" | "cr2" | "cr3" | "nef" | "arw" | "raf" | "orf" | "rw2" => Some(Kind::Known),
+        "jpg" | "jpeg" | "jpe" | "jfif" | "png" | "webp" | "tif" | "tiff" => Some(Kind::Shown),
+        "heic" | "heif" | "avif" | "gif" | "bmp" | "jxl" | "dng" | "cr2" | "cr3" | "nef" | "arw" | "raf" | "orf" | "rw2" => Some(Kind::Known),
         _ => None,
     }
 }
@@ -54,24 +61,18 @@ fn parts(data: &[u8]) -> impl Iterator<Item = (u8, &[u8])> {
         Some((kind, &data[start.min(data.len())..at.min(data.len())]))
     })
 }
-/// Steht das Bild auf der Seite? Dann sind Breite und Höhe vertauscht.
-fn is_sideways(exif: &[u8]) -> bool {
-    let Some(tiff) = exif.strip_prefix(b"Exif\0\0") else { return false };
-    let big = tiff.starts_with(b"MM");
-    let number = |at: usize, count: usize| -> Option<usize> {
-        let part = tiff.get(at..at.checked_add(count)?)?;
-        let add = |sum: usize, &byte: &u8| sum << 8 | usize::from(byte);
-        Some(if big { part.iter().fold(0, add) } else { part.iter().rev().fold(0, add) })
-    };
-    let find = || {
-        let folder = number(4, 4)?;
-        (0..number(folder, 2)?).map_while(|i| folder.checked_add(2 + 12 * i)).find(|&at| number(at, 2) == Some(0x112)).and_then(|at| number(at + 8, 2))
-    };
-    matches!(find(), Some(5..=8))
-}
 pub fn read(data: &[u8]) -> Option<Head> {
     if data.starts_with(b"\x89PNG\r\n\x1a\n") {
         return Some(Head { width: long(data, 16)?, height: long(data, 20)?, taken: None });
+    }
+    if tiff::is_tiff(data) {
+        let (width, height) = tiff::size(data).unwrap_or_default();
+        return Some(Head { width, height, taken: ordner::exif::taken(data).and_then(time::moment) });
+    }
+    if let Some((width, height)) = webp::size(data) {
+        let exif = webp::exif(data).unwrap_or_default();
+        let (width, height) = if tiff::orientation(exif) >= 5 { (height, width) } else { (width, height) };
+        return Some(Head { width, height, taken: ordner::exif::taken(exif).and_then(time::moment) });
     }
     if !grafik::jpeg::is_jpeg(data) {
         return None;
@@ -80,7 +81,8 @@ pub fn read(data: &[u8]) -> Option<Head> {
     let mut sideways = false;
     for (kind, part) in parts(data) {
         match kind {
-            0xe1 => sideways |= is_sideways(part),
+            // Liegt das Bild auf der Seite, sind Breite und Höhe vertauscht.
+            0xe1 => sideways |= part.strip_prefix(b"Exif\0\0").is_some_and(|exif| tiff::orientation(exif) >= 5),
             0xc0..=0xc2 => {
                 let (Some(height), Some(width)) = (word(part, 1), word(part, 3)) else { break };
                 (head.width, head.height) = if sideways { (height as u32, width as u32) } else { (width as u32, height as u32) };
@@ -91,7 +93,7 @@ pub fn read(data: &[u8]) -> Option<Head> {
     }
     Some(head)
 }
-/// Das Farbprofil in einem JPEG oder PNG. Im JPEG kann es auf mehrere Abschnitte verteilt sein.
+/// Das Farbprofil. Im JPEG kann es auf mehrere Abschnitte verteilt sein.
 pub fn profile(data: &[u8]) -> Option<Vec<u8>> {
     if data.starts_with(b"\x89PNG\r\n\x1a\n") {
         let mut at = 8usize;
@@ -105,6 +107,9 @@ pub fn profile(data: &[u8]) -> Option<Vec<u8>> {
                 _ => at += 12 + size,
             }
         }
+    }
+    if let Some(profile) = tiff::profile(data).or_else(|| webp::profile(data)) {
+        return Some(profile.to_vec());
     }
     let mut all: Vec<(u8, &[u8])> = parts(data).filter(|part| part.0 == 0xe2).filter_map(|part| part.1.strip_prefix(b"ICC_PROFILE\0"))
         .filter_map(|part| Some((*part.first()?, part.get(2..)?))).collect();
@@ -149,6 +154,21 @@ mod tests {
         assert!(read(&png).is_none());
         png.extend([0, 0, 1, 0, 0, 0, 0, 7]);
         assert_eq!(read(&png), Some(Head { width: 256, height: 7, taken: None }));
+        // Ein WebP mit Kamera hochkant und Zeit am Ende, dann dieselben Angaben als TIFF
+        let mut exif = b"II*\0\x08\0\0\0\x04\0".to_vec();
+        for (tag, kind, count, value) in [(0x100u16, 3u16, 1u32, 40u32), (0x101, 3, 1, 24), (0x112, 3, 1, 6), (0x132, 2, 20, 62)] {
+            exif.extend([&tag.to_le_bytes()[..], &kind.to_le_bytes(), &count.to_le_bytes(), &value.to_le_bytes()].concat());
+        }
+        exif.extend(b"\0\0\0\x002026:07:01 12:30:00\0");
+        let mut webp = b"RIFF\0\0\0\0WEBPVP8X\x0a\0\0\0\x08\0\0\0\x27\0\0\x17\0\0EXIF".to_vec();
+        webp.extend((exif.len() as u32).to_le_bytes());
+        webp.extend(&exif);
+        let taken = time::moment([2026, 7, 1, 12, 30, 0]);
+        assert!(taken.is_some() && needs_whole(&webp) && needs_whole(&exif) && !needs_whole(&png));
+        assert_eq!(read(&webp), Some(Head { width: 24, height: 40, taken }));
+        assert_eq!(read(&webp[..40]), Some(Head { width: 40, height: 24, taken: None }));
+        assert_eq!(read(&exif), Some(Head { width: 24, height: 40, taken }));
+        assert_eq!(read(&exif[..8]), Some(Head::default()));
         assert!(read(b"nichts").is_none() && read(&[]).is_none());
     }
     #[test]
@@ -173,6 +193,7 @@ mod tests {
     #[test]
     fn endings() {
         assert!(kind(&units("a.JPG")) == Some(Kind::Shown) && kind(&units("a.b.heic")) == Some(Kind::Known));
+        assert!(["a.webp", "a.TIF", "a.tiff"].iter().all(|name| kind(&units(name)) == Some(Kind::Shown)) && kind(&units("a.avif")) == Some(Kind::Known));
         assert!(kind(&units("a.txt")).is_none() && kind(&units(".png")).is_none() && kind(&units("jpg")).is_none());
     }
 }

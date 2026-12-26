@@ -15,6 +15,7 @@ base = { workspace = true }
 client = { workspace = true }
 gui = { workspace = true }
 grafik = { workspace = true }
+bilder = { workspace = true }
 ordner = { workspace = true }
 mediathek = { path = "../mediathek" }
 papierkorb = { workspace = true }

@@ -9,4 +9,5 @@ doctest = false
 
 [dependencies]
 grafik = { workspace = true }
+bilder = { workspace = true }
 ordner = { workspace = true }
