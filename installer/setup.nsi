@@ -73,8 +73,8 @@ FunctionEnd
 Section
   Call Warten
   SetOutPath "$INSTDIR"
-  File "/oname=${DATEI}" "../target/x86_64-pc-windows-msvc/release/fotos.exe"
-  File "/oname=Lizenz.txt" "../LICENSE"
+  File "/oname=${DATEI}" "..\target\x86_64-pc-windows-msvc\release\fotos.exe"
+  File "/oname=Lizenz.txt" "..\LICENSE"
   File "OFL-*.txt"
   WriteUninstaller "$INSTDIR\Entfernen.exe"
   CreateShortcut "$SMPROGRAMS\${NAME}.lnk" "$INSTDIR\${DATEI}"
