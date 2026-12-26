@@ -2,7 +2,7 @@
 //! Was „Fotos“ mit Immich tut, solange das Fenster offen ist: verbinden, abgleichen, suchen, Bilder holen und behalten. Alles davon läuft in
 //! eigenen Threads und liest beim Server nur, dafür sorgt `mediathek::immich`. Hier liegt es im Ordner `Immich` neben der Mediathek, und
 //! verschwindet mit dem Trennen.
-use crate::{cell, net::{self, Line}, secret, work::{self, exists, load, save, send, spawn, Kept, Large, SMALL_SIDE}, App};
+use crate::{cell, net::{self, Line}, secret, work::{self, exists, load, save, send, spawn, try_spawn, Kept, Large, SMALL_SIDE}, App};
 use alloc::{collections::BTreeSet, format, string::{String, ToString}, sync::Arc, vec::Vec};
 use client::{kernel32::*, Found, Mutex, NO_HANDLE};
 use core::{cell::Cell, sync::atomic::{AtomicU32, Ordering::SeqCst}};
@@ -32,6 +32,8 @@ const FACES: usize = 8;
 static TURN: AtomicU32 = AtomicU32::new(0);
 /// Wer im Ordner etwas an seinen Platz legt oder alles löscht, hält das fest.
 static FILES: Mutex<()> = Mutex::new(());
+/// Die wievielte Fassung des Verzeichnisses auf die Platte soll. Eine ältere kommt nicht mehr an ihren Platz.
+static INDEX: AtomicU32 = AtomicU32::new(0);
 /// Die neueste Bitte um ein großes Bild, als Vorschau und als Original, und wie viele gerade kommen
 static NEWEST: [AtomicU32; 2] = [AtomicU32::new(0), AtomicU32::new(0)];
 static LARGE: AtomicU32 = AtomicU32::new(0);
@@ -95,14 +97,14 @@ unsafe fn prepare(store: &[u16]) {
     CreateDirectoryW(ended(&folder(store)).as_ptr(), 0);
     caches(store).iter().for_each(|path| _ = CreateDirectoryW(ended(path).as_ptr(), 0));
 }
-/// Schreibt eine Datei daneben und tauscht sie erst dann ein. Nach dem Trennen bleibt nichts liegen.
-unsafe fn put_with(turn: u32, path: &[u16], write: impl FnOnce(&[u16]) -> bool) -> bool {
+/// Schreibt eine Datei daneben und tauscht sie erst dann ein, wenn `counts` das noch will. Nach dem Trennen bleibt nichts liegen.
+unsafe fn put_with(counts: impl Fn() -> bool, path: &[u16], write: impl FnOnce(&[u16]) -> bool) -> bool {
     let mut part = path.to_vec();
     part.extend(units(&format!(".{:x}.teil", GetCurrentThreadId())));
     let written = write(&part);
     let lock = FILES.lock();
     // 1 = ersetzt, was dort liegt.
-    let good = written && is_now(turn) && MoveFileExW(ended(&part).as_ptr(), ended(path).as_ptr(), 1) != 0;
+    let good = written && counts() && MoveFileExW(ended(&part).as_ptr(), ended(path).as_ptr(), 1) != 0;
     drop(lock);
     if !good {
         DeleteFileW(ended(&part).as_ptr());
@@ -110,7 +112,7 @@ unsafe fn put_with(turn: u32, path: &[u16], write: impl FnOnce(&[u16]) -> bool) 
     good
 }
 pub unsafe fn put(turn: u32, path: &[u16], data: &[u8]) -> bool {
-    put_with(turn, path, |part| save(part, data, false))
+    put_with(|| is_now(turn), path, |part| save(part, data, false))
 }
 /// Alle Dateien eines Ordners: Name, geschrieben, Größe
 unsafe fn files(folder: &[u16]) -> Vec<(Path, u64, u64)> {
@@ -132,8 +134,8 @@ unsafe fn files(folder: &[u16]) -> Vec<(Path, u64, u64)> {
 }
 /// Löscht, was am längsten da ist, bis der Rest höchstens `most` belegt.
 unsafe fn prune(store: &[u16], most: u64) {
-    for folder in caches(store) {
-        let mut all = files(&folder);
+    // Erst beide Listen: Was eine neue Verbindung währenddessen anlegt, steht nicht darin.
+    for mut all in caches(store).map(|folder| files(&folder)) {
         let mut size: u64 = all.iter().map(|file| file.2).sum();
         all.sort_by_key(|file| file.1);
         for (path, _, own) in all {
@@ -143,6 +145,16 @@ unsafe fn prune(store: &[u16], most: u64) {
             DeleteFileW(ended(&path).as_ptr());
             size -= own;
         }
+    }
+}
+/// Löscht, was neben den Bildern liegt, auch angefangene Dateien. Darin kann der verschlüsselte Schlüssel stehen.
+unsafe fn clear(store: &[u16]) {
+    files(&folder(store)).iter().for_each(|file| _ = DeleteFileW(ended(&file.0).as_ptr()));
+}
+/// Wartet `work` auf das Netz, läuft es nie im Thread des Fensters. Gibt es keinen anderen, gilt es als gescheitert.
+unsafe fn off(window: u64, turn: u32, failed: Told, work: impl FnOnce() + 'static) {
+    if try_spawn(work).is_err() {
+        send(window, TOLD, (turn, failed));
     }
 }
 unsafe fn idle_thread() {
@@ -155,9 +167,10 @@ pub unsafe fn open_small(mut line: &Line, store: &[u16], photo: &Photo, key: Key
     // Was hier schiefgeht, sagt nichts über das Bild: Vielleicht hat der Server die Vorschau noch gar nicht gemacht.
     let data = line.ask(&Way::Small(key)).map_err(|_| cell::Error::Away)?;
     let path = picture_name(store, &format!("{:08x}.{:x}.teil", photo.id, GetCurrentThreadId()));
-    let opened = if save(&path, &data, false) { cell::open(&path, SMALL_SIDE).ok() } else { None };
+    // Lässt es sich aber nicht entpacken, hilft auch kein zweites Holen.
+    let opened = if save(&path, &data, false) { cell::open(&path, SMALL_SIDE) } else { Err(cell::Error::Away) };
     DeleteFileW(ended(&path).as_ptr());
-    opened.map(|opened| (opened.picture, (photo.width, photo.height))).ok_or(cell::Error::Away)
+    opened.map(|opened| (opened.picture, (photo.width, photo.height)))
 }
 /// Öffnet eine Datei aus dem Zwischenspeicher, und holt sie vorher, wenn sie fehlt oder sich nicht öffnen lässt.
 unsafe fn open_kept(line: Option<&Line>, turn: u32, path: &[u16], way: &Way, side: u32, go_on: impl FnOnce() -> bool) -> Result<Picture, Fail> {
@@ -170,7 +183,8 @@ unsafe fn open_kept(line: Option<&Line>, turn: u32, path: &[u16], way: &Way, sid
     let mut line = line.ok_or(Fail::Away)?;
     let data = line.ask(way)?;
     if !put(turn, path, &data) {
-        return Err(Fail::Stopped);
+        // Eine volle Platte zum Beispiel. Das Fenster soll es erfahren.
+        return Err(if is_now(turn) { Fail::Answer } else { Fail::Stopped });
     }
     cell::open(path, side).map(|opened| opened.picture).map_err(|_| Fail::Answer)
 }
@@ -203,7 +217,7 @@ impl App {
         if !exists(&login(&store)) {
             // Reste, falls das Trennen nicht zu Ende kam
             if exists(&folder(&store)) {
-                DeleteFileW(ended(&index(&store)).as_ptr());
+                clear(&store);
                 prune(&store, 0);
             }
             return;
@@ -213,6 +227,9 @@ impl App {
             self.state.remote_changed();
         }
         prepare(&store);
+        // Angefangenes von einem Absturz
+        let parts = files(&folder(&store)).into_iter().filter(|file| file.0.ends_with(&units(".teil")));
+        parts.for_each(|file| _ = DeleteFileW(ended(&file.0).as_ptr()));
         (self.state.link, self.immich.opening) = (Link::Busy, true);
         let turn = TURN.load(SeqCst);
         spawn(move || unsafe {
@@ -227,7 +244,7 @@ impl App {
             Ok(both) => both,
             Err(fail) => return self.state.refused(fail),
         };
-        spawn(move || {
+        off(window, turn, Told::Refused(attempt, Fail::Away), move || {
             let told = match net::connect(&address, &key) {
                 Ok(line) => {
                     let can_look = net::can_look(&line);
@@ -251,6 +268,7 @@ impl App {
         let lock = FILES.lock();
         // Zuerst der Schlüssel. Ohne ihn räumt auch der nächste Start den Rest weg.
         let gone = [login(&store), index(&store)].iter().all(|path| DeleteFileW(ended(path).as_ptr()) != 0 || !exists(path));
+        clear(&store);
         drop(lock);
         spawn(move || unsafe { prune(&store, 0) });
         self.immich = Session { attempt: self.immich.attempt, ..Session::default() };
@@ -269,7 +287,7 @@ impl App {
         }
         KillTimer(window, SYNC);
         let (turn, known, now) = (TURN.load(SeqCst), self.state.remote.known(), work::now());
-        spawn(move || {
+        off(window, turn, Told::Synced(Err(Fail::Away)), move || {
             let done = sync(&mut &*line, known, now, &mut |news| Self::tell(window, turn, Told::News(news)));
             if done.is_ok() {
                 Self::tell(window, turn, Told::CanLook(net::can_look(&line)));
@@ -289,7 +307,7 @@ impl App {
             LOOK => {
                 KillTimer(window, LOOK);
                 let (Some(line), text, turn) = (self.immich.line.clone(), self.immich.look.clone(), TURN.load(SeqCst)) else { return true };
-                spawn(move || {
+                off(window, turn, Told::Found(text.clone(), Err(Fail::Away)), move || {
                     let found = (&*line).ask(&Way::Look(text.clone())).and_then(|data| hits(&data).ok_or(Fail::Answer));
                     Self::tell(window, turn, Told::Found(text, found));
                 });
@@ -306,7 +324,7 @@ impl App {
     pub unsafe fn person(&mut self, window: u64, id: u32) {
         let (Some(line), Some(group), turn) = (self.immich.line.clone(), self.state.remote.group(id), TURN.load(SeqCst)) else { return };
         let (key, stamp) = (group.key, group.stamp);
-        spawn(move || {
+        off(window, turn, Told::Person(Err(Fail::Away)), move || {
             let mut members = Vec::new();
             let done = pages(&mut &*line, &Which::Person(key), &mut |page| {
                 members.extend(page.iter().map(|entry| entry.key));
@@ -325,7 +343,8 @@ impl App {
         let (line, store, side, turn) = (self.immich.line.clone(), self.store.folder.clone(), self.state.stage_side(), TURN.load(SeqCst));
         let newest = &NEWEST[usize::from(full)];
         let own = newest.fetch_add(1, SeqCst) + 1;
-        spawn(move || unsafe {
+        let real = (photo.width, photo.height);
+        let started = try_spawn(move || unsafe {
             let is_newest = || newest.load(SeqCst) == own;
             let name = |end: char| picture_name(&store, &format!("{id:08x}-{:016x}.{end}", photo.changed));
             let line = line.as_deref();
@@ -357,11 +376,14 @@ impl App {
             if matches!(result, Err(Fail::Stopped)) {
                 return;
             }
-            send(window, work::LARGE, Large { id, full, picture: result.ok(), real: (photo.width, photo.height) });
+            send(window, work::LARGE, Large { id, full, picture: result.ok(), real });
             if full {
                 prune(&store, MOST_KEPT);
             }
         });
+        if started.is_err() {
+            send(window, work::LARGE, Large { id, full, picture: None, real });
+        }
     }
     /// Gesichter für die Seite „Personen“, soweit sie zu sehen sind
     pub unsafe fn ask_faces(&mut self, window: u64) {
@@ -376,7 +398,7 @@ impl App {
         self.immich.facing = true;
         self.immich.faces.extend(ids.iter().map(|one| one.0));
         let (line, store, turn) = (self.immich.line.clone(), self.store.folder.clone(), TURN.load(SeqCst));
-        spawn(move || unsafe {
+        off(window, turn, Told::Faced, move || unsafe {
             for (id, key) in ids {
                 // shortcut: Ein neues Gesicht in Immich erscheint erst, wenn das alte hier verdrängt ist. Stört das, den Stand der Person in den Namen nehmen.
                 let face = open_kept(line.as_deref(), turn, &picture_name(&store, &format!("{id:08x}.p")), &Way::Face(key), 256, || true);
@@ -414,9 +436,10 @@ impl App {
     }
     unsafe fn keep_index(&self) {
         let (data, path, turn) = (self.state.remote.write(), index(&self.store.folder), TURN.load(SeqCst));
+        let own = INDEX.fetch_add(1, SeqCst) + 1;
         spawn(move || unsafe {
             if load(&path, 1 << 28).as_ref() != Some(&data) {
-                put(turn, &path, &data);
+                put_with(|| is_now(turn) && INDEX.load(SeqCst) == own, &path, |part| save(part, &data, false));
             }
         });
     }
@@ -533,7 +556,7 @@ impl App {
         prepare(&self.store.folder);
         let path = login(&self.store.folder);
         spawn(move || unsafe {
-            if !put_with(turn, &path, |part| secret::keep(part, &address, &key)) {
+            if !put_with(|| is_now(turn), &path, |part| secret::keep(part, &address, &key)) {
                 Self::tell(window, turn, Told::Unkept);
             }
         });

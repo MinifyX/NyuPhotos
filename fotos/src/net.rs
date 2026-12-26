@@ -2,10 +2,10 @@
 //! Die einzige Stelle mit Netz. Gefragt wird nur, was `mediathek::immich::Way` kennt, und nur bei der eingetragenen Adresse. Verschlüsselung und
 //! Zertifikate prüft Windows, ein schlechtes Zertifikat beendet die Anfrage. Weiterleitungen nimmt hier niemand mit: Der Schlüssel ginge mit.
 use alloc::{format, vec::Vec};
-use client::last_error;
+use client::{kernel32::GetTickCount64, last_error};
 use core::{ptr::{null, null_mut}, sync::atomic::{AtomicBool, Ordering::SeqCst}};
 use gui::wide;
-use mediathek::immich::{wipe, Address, Fail, Net, Secret, Verb, Way};
+use mediathek::immich::{is_too_slow, wipe, Address, Fail, Net, Secret, Verb, Way};
 
 #[bridge::import]
 #[link(name = "winhttp", kind = "raw-dylib")]
@@ -18,6 +18,7 @@ extern "system" {
     fn WinHttpSendRequest(request: u64, heads: *const u16, long: u32, body: *const u8, size: u32, whole: u32, context: usize) -> i32;
     fn WinHttpReceiveResponse(request: u64, _: u64) -> i32;
     fn WinHttpQueryHeaders(request: u64, what: u32, name: *const u16, value: *mut u32, size: *mut u32, index: *mut u32) -> i32;
+    fn WinHttpQueryDataAvailable(request: u64, size: *mut u32) -> i32;
     fn WinHttpReadData(request: u64, data: *mut u8, size: u32, read: *mut u32) -> i32;
     fn WinHttpCloseHandle(handle: u64) -> i32;
 }
@@ -55,8 +56,10 @@ impl Line {
     pub fn new(address: Address, key: Option<Secret>) -> Result<Self, Fail> {
         unsafe {
             let agent = wide("NyuPhotos");
-            // 4 = der Weg ins Netz, den Windows selbst findet. Das kennt es erst seit 8.1.
-            let session = [4, 0].into_iter().map(|access| WinHttpOpen(agent.as_ptr(), access, null(), null(), 0)).find(|&session| session != 0).ok_or_else(failed)?;
+            // 4 = der Weg ins Netz, den Windows selbst findet. Das kennt es erst seit 8.1. Unverschlüsselt geht es nur geradewegs zum Server (1),
+            // sonst läse ein Proxy den Schlüssel mit.
+            let ways: &[u32] = if address.secure { &[4, 0] } else { &[1] };
+            let session = ways.iter().map(|&access| WinHttpOpen(agent.as_ptr(), access, null(), null(), 0)).find(|&session| session != 0).ok_or_else(failed)?;
             let session = Owned(session);
             // Nur TLS 1.2 und 1.3. Ein Windows ohne 1.3 lehnt beides zusammen ab.
             if !set(session.0, 84, 0x2800) {
@@ -64,6 +67,8 @@ impl Line {
             }
             // Gepackte Antworten. Geht das nicht, kommen sie eben ungepackt.
             set(session.0, 118, 3);
+            // Auch die Köpfe der Antwort müssen in dieser Zeit ganz da sein.
+            set(session.0, 7, 30_000);
             if WinHttpSetTimeouts(session.0, 10_000, 10_000, 20_000, 30_000) == 0 {
                 return Err(failed());
             }
@@ -75,7 +80,7 @@ impl Line {
         }
     }
     /// Was noch läuft, endet beim nächsten Stück mit `Fail::Stopped`.
-    // shortcut: mitten im Warten auf den Server greift das erst nach dessen Zeitgrenze, bei Bedarf hier die offenen Anfragen schließen.
+    // shortcut: mitten im Warten auf den Server greift das erst nach dessen Zeitgrenze (30 s), bei Bedarf hier die offenen Anfragen schließen.
     pub fn stop(&self) {
         self.stopped.store(true, SeqCst);
     }
@@ -135,10 +140,15 @@ impl Line {
         }
         let mut data = Vec::new();
         let mut part = alloc::vec![0u8; 1 << 16];
+        let start = GetTickCount64();
         loop {
             self.go_on()?;
-            let mut read = 0;
-            if WinHttpReadData(request.0, part.as_mut_ptr(), part.len() as u32, &mut read) == 0 {
+            if is_too_slow(GetTickCount64() - start, data.len()) {
+                return Err(Fail::Away);
+            }
+            let (mut ready, mut read) = (0, 0);
+            // `WinHttpReadData` wartet sonst, bis der ganze Puffer voll ist. Ob es zu Ende ist, sagt erst das Lesen.
+            if WinHttpQueryDataAvailable(request.0, &mut ready) == 0 || WinHttpReadData(request.0, part.as_mut_ptr(), ready.clamp(1, part.len() as u32), &mut read) == 0 {
                 return Err(failed());
             }
             let Some(part) = part.get(..read as usize).filter(|part| !part.is_empty()) else { return Ok(data) };

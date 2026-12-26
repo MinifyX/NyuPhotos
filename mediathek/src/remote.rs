@@ -170,7 +170,8 @@ impl Remote {
         let (mut seen, mut people) = (BTreeSet::new(), BTreeSet::new());
         for entry in all {
             let old = self.find(&entry.key);
-            let Some(id) = old.or_else(|| self.number()) else { return };
+            // Die Grenze gilt für Zeitleiste und Alben zusammen.
+            let Some(id) = old.or_else(|| (self.photos.len() < MOST).then(|| self.number()).flatten()) else { continue };
             seen.insert(id);
             people.extend(entry.people.iter().map(|&key| (key, id)));
             let photo = Photo { id, path: units(&entry.name), size: entry.size, changed: entry.look, taken: entry.taken, width: entry.width, height: entry.height, known: true,
@@ -178,6 +179,7 @@ impl Remote {
             let mut far = Far { photo, key: entry.key, sum: entry.sum, video: entry.video, spot: entry.spot, shown, twins: Vec::new() };
             if let Some(old) = old.and_then(|id| self.get_mut(id)) {
                 far.shown |= old.shown;
+                // Gilt nur bis zum Beenden: Vielleicht war nur die Übertragung schlecht.
                 far.photo.broken = old.photo.broken && old.photo.changed == far.photo.changed;
                 // Bis zum nächsten `pair` steht es sonst kurz zweimal da.
                 if far.sum == old.sum {
@@ -238,7 +240,7 @@ impl Remote {
             text(&mut out, spot);
             [photo.size, photo.changed, photo.taken as u64].into_iter().for_each(|value| out.full(value));
             [photo.width, photo.height, video.unwrap_or(0)].into_iter().for_each(|value| out.long(value));
-            out.0.push(u8::from(photo.favorite) | u8::from(photo.broken) << 1 | u8::from(*shown) << 2 | u8::from(video.is_some()) << 3);
+            out.0.push(u8::from(photo.favorite) | u8::from(*shown) << 2 | u8::from(video.is_some()) << 3);
         }
         out.long(self.groups.len() as u32);
         for group in &self.groups {
@@ -277,7 +279,7 @@ impl Remote {
             let (id, key, sum, path, spot) = (from.long()?, from.bytes()?, from.bytes()?, from.path()?, from.text()?);
             let (size, changed, taken) = (from.full()?, from.full()?, from.full()? as i64);
             let (width, height, video, [flags]) = (from.long()?, from.long()?, from.long()?, from.bytes()?);
-            let photo = Photo { id, path, size, changed, taken, width, height, known: true, favorite: flags & 1 != 0, broken: flags & 2 != 0, ..Photo::default() };
+            let photo = Photo { id, path, size, changed, taken, width, height, known: true, favorite: flags & 1 != 0, ..Photo::default() };
             Some(Far { photo, key, sum, video: (flags & 8 != 0).then_some(video), spot, shown: flags & 4 != 0, twins: Vec::new() })
         })?;
         let groups = from.list(|from| {
@@ -287,7 +289,10 @@ impl Remote {
         })?;
         let sums = from.list(|from| Some((from.long()?, (from.full()?, from.bytes()?))))?.into_iter().collect();
         let ids = FAR..next;
-        let good = next <= LOOSE && photos.windows(2).all(|two| two[0].photo.id < two[1].photo.id) && photos.iter().map(|far| far.photo.id).chain(groups.iter().map(|group| group.id)).all(|id| ids.contains(&id));
+        // Damit wird gerechnet. Zeiten passen in jedes Jahr, das ein Kalender kennt.
+        let sane = |photo: &Photo| photo.taken.unsigned_abs() < 1 << 40 && photo.width.max(photo.height) <= 1 << 20;
+        let good = photos.iter().all(|far| sane(&far.photo)) && (0..1 << 50).contains(&newest) && (0..1 << 40).contains(&swept) && odd.abs() < MOST_COUNT;
+        let good = good && photos.len() <= MOST && next <= LOOSE && photos.windows(2).all(|two| two[0].photo.id < two[1].photo.id) && photos.iter().map(|far| far.photo.id).chain(groups.iter().map(|group| group.id)).all(|id| ids.contains(&id));
         let index = photos.iter().map(|far| (far.key, far.photo.id)).collect();
         good.then_some(Remote { photos, groups, next, newest, swept, odd, sums, mates: BTreeMap::new(), index })
     }
@@ -337,8 +342,10 @@ pub fn sync(net: &mut impl Net, known: Known, now: Moment, tell: &mut impl FnMut
             shown.extend(page.iter().map(|entry| entry.key));
             tell(News::Pictures(page, true));
         })?;
+        // Eine Zeit weit in der Zukunft würde sonst alles verdecken, was danach kommt. Ein Tag Abstand reicht für jede Zeitzone.
+        newest = newest.min((now + DAY) * 1000);
         let there = count(&net.ask(&Way::Count)?).ok_or(Fail::Answer)?;
-        whole = there as i64 - shown.len() as i64 != odd;
+        whole = there - shown.len() as i64 != odd;
     }
     if whole {
         (shown, newest) = (BTreeSet::new(), 0);
@@ -347,16 +354,21 @@ pub fn sync(net: &mut impl Net, known: Known, now: Moment, tell: &mut impl FnMut
             shown.extend(page.iter().map(|entry| entry.key));
             tell(News::Pictures(page, true));
         })?;
-        odd = count(&net.ask(&Way::Count)?).ok_or(Fail::Answer)? as i64 - shown.len() as i64;
+        odd = count(&net.ask(&Way::Count)?).ok_or(Fail::Answer)? - shown.len() as i64;
         // Das dauert. Was in der Zeit dazukam, kann auf einer Seite stehen, die schon durch war: Beim nächsten Mal zählen die letzten Tage noch einmal.
         newest = newest.min((now - 2 * DAY) * 1000);
     }
+    let mut all = 0;
     for album in listed.into_iter().filter(|album| known.albums.get(&album.key) != Some(&album.stamp)) {
         let mut members = Vec::new();
         pages(net, &Which::Album(album.key), &mut |page| {
             members.extend(page.iter().map(|entry| entry.key));
             tell(News::Pictures(page, false));
         })?;
+        all += members.len();
+        if all > 4 * MOST {
+            return Err(Fail::Answer);
+        }
         tell(News::Members(album.key, album.stamp, members));
     }
     // Erst jetzt, denn ein Bild, das nicht mehr in der Zeitleiste steht, kann noch in einem Album sein.
@@ -491,6 +503,22 @@ mod tests {
         assert!(!far.0.asked.contains(&Way::Pictures(Which::Mine, None)));
         far.1 = true;
         assert_eq!(sync(&mut far, remote.known(), NOW, &mut |_| {}), Err(Fail::Answer));
+    }
+    /// Ein Bild, das angeblich erst in Jahren geändert wird, verdeckt nicht, was bis dahin dazukommt.
+    #[test]
+    fn a_time_in_the_future() {
+        let (mut far, mut remote) = (server(&[(1, 10, true)], &[]), Remote::default());
+        run(&mut far, &mut remote, NOW).unwrap();
+        remote.newest = i64::MAX / 4;
+        run(&mut far, &mut remote, NOW + 60).unwrap();
+        assert_eq!(remote.newest, (NOW + 60 + DAY) * 1000);
+        let wrong: [fn(&mut Remote); 5] =
+            [|far| far.newest = i64::MAX, |far| far.odd = i64::MIN + 1, |far| far.swept = -1, |far| far.photos[0].photo.taken = i64::MIN, |far| far.photos[0].photo.width = u32::MAX];
+        for change in wrong {
+            let mut copy = remote.clone();
+            change(&mut copy);
+            assert!(Remote::read(&copy.write()).is_none());
+        }
     }
     #[test]
     fn the_same_picture_twice() {

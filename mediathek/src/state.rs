@@ -1086,7 +1086,8 @@ impl State {
     }
     /// Zeigt eine Datei, die von außen kam. Gehört sie zur Mediathek, öffnet sie sich dort, sonst zusammen mit den anderen im selben Ordner.
     pub fn show_file(&mut self, path: &[u16], around: Vec<Seen>) {
-        self.ask = None;
+        // Schließt auch „Immich verbinden“ und überschreibt den Schlüssel im Feld.
+        self.act(Act::No, false);
         let known = self.library.photos.iter().find(|photo| self.is_here(photo) && ordner::names::same(&photo.path, path)).map(|photo| photo.id);
         if let Some(id) = known {
             self.act(Act::Place(Place::All), false);
@@ -1304,6 +1305,12 @@ mod tests {
         // Kommt die Absage erst nach dem Abbrechen, stört sie nicht mehr.
         window.0.refused(Fail::Away);
         assert!(window.0.wrong.is_none() && window.0.ask.is_none());
+        // Auch eine Datei aus dem Explorer schließt das Fenster samt Schlüssel.
+        window.0.login("");
+        window.click(Act::Secret);
+        write(&mut window, "nurzumtesten");
+        window.0.show_file(&[], Vec::new());
+        assert!(window.0.ask.is_none() && window.0.secret.is_empty());
     }
     #[test]
     fn immich_is_only_shown() {

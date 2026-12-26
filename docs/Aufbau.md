@@ -122,6 +122,8 @@ Die App liest bei Immich nur. Alle Anfragen stehen in `Way` in [`immich.rs`](htt
 Regeln dabei:
 
 - Weiterleitungen nimmt die App nicht mit, sonst bekäme ein anderer Server den Schlüssel. Fehler im Zertifikat beenden die Anfrage.
+- Verschlüsselt geht es über den Proxy, den Windows vorgibt. Unverschlüsselt immer geradewegs zum Server, sonst läse ein Proxy den Schlüssel mit.
+- Jede Anfrage hat Zeitgrenzen. Kommen nach einer halben Minute im Schnitt weniger als 16 KB in der Sekunde an, bricht die App ab.
 - Was der Server schickt, gilt als feindlich. Größe, Tiefe und Anzahl sind begrenzt, Namen werden gesäubert. Dateien im Zwischenspeicher heißen nie so, wie der Server es will. Bilder entpackt nur der abgeschottete Prozess.
 - Als gelöscht gilt ein Bild erst, wenn der Server seine ganze Zeitleiste genannt hat und es nicht dabei war.
 - Gleiche Bilder erkennt die App an der SHA-1 des Inhalts. Sie rechnet sie nur für Dateien, deren Größe zu einem Bild bei Immich passt.

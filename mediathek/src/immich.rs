@@ -297,6 +297,8 @@ pub struct Listed {
     /// Steht hier etwas anderes als beim letzten Mal, hat sich das Album geändert.
     pub stamp: (i64, u32),
 }
+/// So viele Bilder hat kein Server.
+pub const MOST_COUNT: i64 = 1 << 40;
 /// Steht dort ein Immich, das „Fotos“ versteht?
 pub fn check_server(ping: &[u8], version: &[u8]) -> Result<(), Fail> {
     if Json::read(ping).ok_or(Fail::Strange)?.get("res").text() != Some("pong") {
@@ -318,8 +320,15 @@ pub fn check_rights(me: &[u8]) -> Result<(), Fail> {
 pub fn can_look(features: &[u8]) -> bool {
     Json::read(features).is_some_and(|features| features.get("smartSearch").is_true())
 }
-pub fn count(data: &[u8]) -> Option<u64> {
-    Json::read(data)?.list()?.iter().map(|bucket| bucket.get("count").number()).try_fold(0u64, |all, one| all.checked_add(one?))
+/// Wie viele Bilder die Zeitleiste hat. Eine unsinnig große Zahl gilt nicht.
+pub fn count(data: &[u8]) -> Option<i64> {
+    let all = Json::read(data)?.list()?.iter().map(|bucket| bucket.get("count").number()).try_fold(0u64, |all, one| all.checked_add(one?))?;
+    i64::try_from(all).ok().filter(|all| *all < MOST_COUNT)
+}
+/// Kommt die Antwort so langsam, dass sich das Warten nicht lohnt? `time` in Millisekunden. Nach einer halben Minute müssen es im Schnitt
+/// 16 KB in der Sekunde sein, sonst hielte ein tröpfelnder Server eine Anfrage beliebig lange fest.
+pub fn is_too_slow(time: u64, size: usize) -> bool {
+    time > 30_000 + size as u64 / 16
 }
 /// Eine Seite Bilder und die Marke für die nächste. Ein Eintrag, der nicht zu verstehen ist, macht die ganze Seite ungültig: Sonst gälte er
 /// als gelöscht.
@@ -327,7 +336,12 @@ pub fn pictures(data: &[u8]) -> Option<(Vec<Entry>, Option<String>)> {
     let answer = Json::read(data)?;
     let assets = answer.get("assets");
     let all = assets.get("items").list()?.iter().map(entry).collect::<Option<Vec<Entry>>>()?;
-    Some((all, assets.get("nextCursor").text().filter(|cursor| cursor.len() <= 4096).map(Into::into)))
+    // Nur `null` heißt, dass es die letzte war. Sonst gälte der Rest als gelöscht.
+    let next = match assets.get("nextCursor") {
+        Json::Null => None,
+        next => Some(next.text().filter(|cursor| cursor.len() <= 4096)?.into()),
+    };
+    Some((all, next))
 }
 /// Nur die Nummern der Treffer, die besten zuerst
 pub fn hits(data: &[u8]) -> Option<Vec<Key>> {
@@ -561,6 +575,10 @@ mod tests {
         assert!(more && listed.len() == 1 && listed[0].name.is_empty());
         let listed = albums(format!(r#"[{{"id":"{ID}","albumName":"Nordsee","assetCount":3,"updatedAt":"1970-01-01T00:00:01.000Z"}}]"#).as_bytes()).unwrap();
         assert!(listed[0].name == "Nordsee" && listed[0].stamp == (1000, 3));
+        assert!(count(br#"[{"count":9007199254740991}]"#).is_none());
+        let page = |next: &str| pictures(format!(r#"{{"assets":{{"items":[],"nextCursor":{next}}}}}"#).as_bytes()).map(|page| page.1);
+        assert!(page("null") == Some(None) && page("\"2\"") == Some(Some("2".into())) && page("2").is_none() && page(&format!("\"{}\"", "x".repeat(4097))).is_none());
+        assert!(!is_too_slow(30_000, 0) && is_too_slow(30_001, 0) && !is_too_slow(60_000, 480_000) && is_too_slow(60_001, 480_000));
         assert!(count(br#"[{"count":2},{"count":3}]"#) == Some(5) && count(br#"[{"count":"2"}]"#).is_none() && count(b"{}").is_none());
     }
     #[test]
