@@ -10,15 +10,15 @@ license = "GPL-3.0-or-later"
 repository = "https://github.com/MinifyX/NyuPhotos"
 
 [workspace.dependencies]
-nt = { git = "https://github.com/MinifyX/NyuKit", tag = "v2" }
-grafik = { git = "https://github.com/MinifyX/NyuKit", tag = "v2" }
-bilder = { git = "https://github.com/MinifyX/NyuKit", tag = "v2" }
-ordner = { git = "https://github.com/MinifyX/NyuKit", tag = "v2" }
-base = { git = "https://github.com/MinifyX/NyuKit", tag = "v2" }
-bridge = { git = "https://github.com/MinifyX/NyuKit", tag = "v2" }
-client = { git = "https://github.com/MinifyX/NyuKit", tag = "v2" }
-gui = { git = "https://github.com/MinifyX/NyuKit", tag = "v2" }
-papierkorb = { git = "https://github.com/MinifyX/NyuKit", tag = "v2" }
+nt = { git = "https://github.com/MinifyX/NyuKit", rev = "f970a1d89e10fd06550991ea77d8e0d95cc6b84b" }
+grafik = { git = "https://github.com/MinifyX/NyuKit", rev = "f970a1d89e10fd06550991ea77d8e0d95cc6b84b" }
+bilder = { git = "https://github.com/MinifyX/NyuKit", rev = "f970a1d89e10fd06550991ea77d8e0d95cc6b84b" }
+ordner = { git = "https://github.com/MinifyX/NyuKit", rev = "f970a1d89e10fd06550991ea77d8e0d95cc6b84b" }
+base = { git = "https://github.com/MinifyX/NyuKit", rev = "f970a1d89e10fd06550991ea77d8e0d95cc6b84b" }
+bridge = { git = "https://github.com/MinifyX/NyuKit", rev = "f970a1d89e10fd06550991ea77d8e0d95cc6b84b" }
+client = { git = "https://github.com/MinifyX/NyuKit", rev = "f970a1d89e10fd06550991ea77d8e0d95cc6b84b" }
+gui = { git = "https://github.com/MinifyX/NyuKit", rev = "f970a1d89e10fd06550991ea77d8e0d95cc6b84b" }
+papierkorb = { git = "https://github.com/MinifyX/NyuKit", rev = "f970a1d89e10fd06550991ea77d8e0d95cc6b84b" }
 
 [profile.dev]
 panic = "abort"
