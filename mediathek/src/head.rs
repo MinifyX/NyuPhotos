@@ -1,17 +1,17 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Der Anfang einer Bilddatei: Größe, Aufnahmezeit, Farbraum. Das Bild selbst wird dafür nicht entpackt. Die Datei kann von überall her
 //! kommen, also gilt keine Länge darin ungeprüft.
-use crate::{time, Moment};
+use crate::{avif, time, Moment};
 use alloc::{vec, vec::Vec};
 use bilder::{tiff, webp};
 
 /// So viel vom Anfang genügt fast immer. Steht die Größe weiter hinten, kommt sie später vom Entpacken.
 pub const MOST: usize = 256 << 10;
-/// TIFF und WebP dürfen ihre Angaben ans Ende schreiben, bis zu dieser Größe wird dafür alles gelesen.
+/// TIFF, WebP und AVIF dürfen ihre Angaben ans Ende schreiben, bis zu dieser Größe wird dafür alles gelesen.
 /// shortcut: In größeren mit Angaben am Ende fehlt die Aufnahmezeit, dann gilt die der Datei. Sonst müsste das Lesen in der Datei springen.
 pub const MOST_WHOLE: usize = 64 << 20;
 pub fn needs_whole(data: &[u8]) -> bool {
-    tiff::is_tiff(data) || webp::is_webp(data)
+    tiff::is_tiff(data) || webp::is_webp(data) || avif::is_avif(data)
 }
 
 #[derive(Default, Clone, Copy, PartialEq, Debug)]
@@ -32,8 +32,8 @@ pub fn kind(name: &[u16]) -> Option<Kind> {
     let at = name.iter().rposition(|&unit| unit == u16::from(b'.')).filter(|&at| at > 0)?;
     let ending = ordner::names::text(&name[at + 1..]).to_ascii_lowercase();
     match ending.as_str() {
-        "jpg" | "jpeg" | "jpe" | "jfif" | "png" | "webp" | "tif" | "tiff" => Some(Kind::Shown),
-        "heic" | "heif" | "avif" | "gif" | "bmp" | "jxl" | "dng" | "cr2" | "cr3" | "nef" | "arw" | "raf" | "orf" | "rw2" => Some(Kind::Known),
+        "jpg" | "jpeg" | "jpe" | "jfif" | "png" | "webp" | "avif" | "tif" | "tiff" => Some(Kind::Shown),
+        "heic" | "heif" | "gif" | "bmp" | "jxl" | "dng" | "cr2" | "cr3" | "nef" | "arw" | "raf" | "orf" | "rw2" => Some(Kind::Known),
         _ => None,
     }
 }
@@ -74,6 +74,10 @@ pub fn read(data: &[u8]) -> Option<Head> {
         let (width, height) = if tiff::orientation(exif) >= 5 { (height, width) } else { (width, height) };
         return Some(Head { width, height, taken: ordner::exif::taken(exif).and_then(time::moment) });
     }
+    if avif::is_avif(data) {
+        let (width, height) = avif::size(data).unwrap_or_default();
+        return Some(Head { width, height, taken: avif::exif(data).and_then(|exif| ordner::exif::taken(&exif)).and_then(time::moment) });
+    }
     if !grafik::jpeg::is_jpeg(data) {
         return None;
     }
@@ -108,7 +112,7 @@ pub fn profile(data: &[u8]) -> Option<Vec<u8>> {
             }
         }
     }
-    if let Some(profile) = tiff::profile(data).or_else(|| webp::profile(data)) {
+    if let Some(profile) = tiff::profile(data).or_else(|| webp::profile(data)).or_else(|| avif::profile(data)) {
         return Some(profile.to_vec());
     }
     let mut all: Vec<(u8, &[u8])> = parts(data).filter(|part| part.0 == 0xe2).filter_map(|part| part.1.strip_prefix(b"ICC_PROFILE\0"))
@@ -193,7 +197,7 @@ mod tests {
     #[test]
     fn endings() {
         assert!(kind(&units("a.JPG")) == Some(Kind::Shown) && kind(&units("a.b.heic")) == Some(Kind::Known));
-        assert!(["a.webp", "a.TIF", "a.tiff"].iter().all(|name| kind(&units(name)) == Some(Kind::Shown)) && kind(&units("a.avif")) == Some(Kind::Known));
+        assert!(["a.webp", "a.TIF", "a.tiff", "a.avif"].iter().all(|name| kind(&units(name)) == Some(Kind::Shown)));
         assert!(kind(&units("a.txt")).is_none() && kind(&units(".png")).is_none() && kind(&units("jpg")).is_none());
     }
 }

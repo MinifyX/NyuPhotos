@@ -7,7 +7,7 @@ use client::{kernel32::*, Mutex, Started, NO_HANDLE};
 use core::{mem::size_of_val, ptr::null};
 use bilder::{tiff, webp};
 use grafik::{jpeg, mix, png, png::Picture};
-use mediathek::{color, head};
+use mediathek::{avif, color, head};
 use papierkorb::ended;
 
 /// So lange darf ein Bild dauern.
@@ -221,6 +221,7 @@ pub unsafe fn serve(side: u32) -> u32 {
     let found = match () {
         _ if jpeg::is_jpeg(&data) => jpeg::read_up_to(&data, MOST_SIDE),
         _ if webp::is_webp(&data) => webp::read_up_to(&data, MOST_SIDE),
+        _ if avif::is_avif(&data) => avif::read_up_to(&data, MOST_SIDE),
         _ if tiff::is_tiff(&data) => tiff::read_up_to(&data, MOST_SIDE),
         _ => png::read_up_to(&data, MOST_SIDE),
     };
