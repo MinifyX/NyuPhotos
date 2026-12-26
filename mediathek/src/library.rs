@@ -67,6 +67,15 @@ pub struct Seen {
     /// Dasselbe in Ortszeit
     pub local: Moment,
 }
+/// Was in einem Ordner der Mediathek zu finden war
+pub struct Look {
+    pub folder: Path,
+    pub seen: Vec<Seen>,
+    /// Der ganze Ordner ließ sich lesen. Sonst fehlt nichts, was nicht zu sehen war.
+    pub complete: bool,
+    /// Es gibt ihn gerade. Sonst kann der Stick abgezogen sein oder jetzt einen anderen Buchstaben haben.
+    pub here: bool,
+}
 #[derive(Clone, PartialEq, Debug)]
 pub struct Library {
     /// Nach `id` geordnet
@@ -124,12 +133,25 @@ impl Library {
     /// Gleicht das Verzeichnis mit dem ab, was in `folder` liegt. `complete` = der ganze Ordner ließ sich lesen. Sonst fehlt nichts, was
     /// nicht zu sehen war: Der Stick kann abgezogen, die Festplatte abgemeldet sein. Liefert, ob sich etwas geändert hat.
     pub fn merge(&mut self, folder: &[u16], seen: Vec<Seen>, complete: bool) -> bool {
-        let mut found: BTreeMap<Vec<char>, Seen> = seen.into_iter().map(|seen| (folded(&seen.path), seen)).collect();
+        self.merge_all(Vec::from([Look { folder: folder.to_vec(), seen, complete, here: true }]))
+    }
+    /// Gleicht mehrere Ordner zusammen ab. Nur so fällt auf, dass ein Foto von einem in den anderen gewandert ist.
+    pub fn merge_all(&mut self, looks: Vec<Look>) -> bool {
+        let mut found: BTreeMap<Vec<char>, Seen> = BTreeMap::new();
+        let mut folders = Vec::new();
+        for look in looks {
+            found.extend(look.seen.into_iter().map(|seen| (folded(&seen.path), seen)));
+            folders.push((look.folder, look.complete, look.here));
+        }
         let (mut missing, mut changed) = (Vec::new(), false);
+        // Fotos auf Laufwerken, die gerade fehlen, nach dem Pfad ohne Buchstaben
+        let mut unplugged: BTreeMap<Vec<char>, Vec<usize>> = BTreeMap::new();
         for (at, photo) in self.photos.iter_mut().enumerate() {
-            if matches!(photo.place, Where::Bin(..)) || !inside(folder, &photo.path) {
+            let mut own = folders.iter().filter(|folder| inside(&folder.0, &photo.path)).peekable();
+            if matches!(photo.place, Where::Bin(..)) || own.peek().is_none() {
                 continue;
             }
+            let (complete, here) = own.fold((false, false), |all, folder| (all.0 || folder.1, all.1 || folder.2));
             match found.remove(&folded(&photo.path)) {
                 Some(seen) => {
                     changed |= photo.place != Where::Here;
@@ -141,6 +163,11 @@ impl Library {
                     }
                 }
                 None if complete => missing.push(at),
+                None if !here => {
+                    if let Some(rest) = without_letter(&folded(&photo.path)) {
+                        unplugged.entry(rest.to_vec()).or_default().push(at);
+                    }
+                }
                 None => {}
             }
         }
@@ -153,9 +180,18 @@ impl Library {
         }
         let mut twins: BTreeMap<(u64, u64), u32> = BTreeMap::new();
         found.values().for_each(|seen| *twins.entry((seen.size, seen.changed)).or_default() += 1);
-        for seen in found.into_values() {
+        for (path, seen) in found {
             let key = (seen.size, seen.changed);
             changed = true;
+            // Derselbe Stick unter einem anderen Buchstaben: gleicher Pfad, gleiche Größe und Zeit
+            if let Some(rest) = without_letter(&path) {
+                if let Some(&[at]) = unplugged.get(rest).map(Vec::as_slice).filter(|all| all.iter().all(|&at| (self.photos[at].size, self.photos[at].changed) == key)) {
+                    // Jeden Eintrag nur einmal, auch wenn zwei neue Laufwerke dasselbe Bild haben.
+                    unplugged.remove(rest);
+                    (self.photos[at].path, self.photos[at].place) = (seen.path, Where::Here);
+                    continue;
+                }
+            }
             if let (Some([at]), Some(1)) = (gone.get(&key).map(Vec::as_slice), twins.get(&key)) {
                 let photo = &mut self.photos[*at];
                 (photo.path, photo.place) = (seen.path, Where::Here);
@@ -209,6 +245,10 @@ impl Library {
         self.photos.iter().filter(|photo| matches!(photo.place, Where::Bin(_, when) if now - when > KEPT_DAYS * crate::time::DAY)).map(|photo| photo.id).collect()
     }
 }
+/// Der Pfad ohne den Buchstaben des Laufwerks
+fn without_letter(path: &[char]) -> Option<&[char]> {
+    path.get(1..).filter(|rest| rest.starts_with(&[':', '\\']))
+}
 trait Sorted {
     fn contains_sorted(&self, at: usize) -> bool;
 }
@@ -261,6 +301,45 @@ mod tests {
         // Kommen zwei in Frage, rät das Verzeichnis nicht.
         library.merge(&units(r"C:\Bilder"), vec![seen(r"C:\Bilder\x.jpg", 20, 2), seen(r"C:\Bilder\y.jpg", 20, 2)], true);
         assert!(library.get(id).unwrap().place == Where::Missing && library.photos.len() == 5);
+    }
+    #[test]
+    fn moving_between_folders_keeps_everything() {
+        // Beide Richtungen: in einen Ordner davor und in einen danach
+        for (from, to) in [(r"D:\Fotos", r"C:\Bilder"), (r"C:\Bilder", r"D:\Fotos")] {
+            let mut library = Library::default();
+            [r"C:\Bilder", r"D:\Fotos"].iter().for_each(|folder| assert!(library.add_folder(units(folder))));
+            let look = |folder: &str, seen: Vec<Seen>| Look { folder: units(folder), seen, complete: true, here: true };
+            let looks = |at: &str| [r"C:\Bilder", r"D:\Fotos"].map(|folder| look(folder, if folder == at { vec![seen(&alloc::format!(r"{folder}\a.jpg"), 10, 1)] } else { vec![] }));
+            library.merge_all(looks(from).into());
+            let id = library.photos[0].id;
+            library.get_mut(id).unwrap().favorite = true;
+            library.merge_all(looks(to).into());
+            let photo = library.get(id).unwrap();
+            assert!(library.photos.len() == 1 && photo.favorite && photo.place == Where::Here && photo.path == units(&alloc::format!(r"{to}\a.jpg")));
+        }
+    }
+    #[test]
+    fn other_letter_is_the_same_stick() {
+        let mut library = Library::default();
+        let look = |folder: &str, seen: Vec<Seen>, here| Look { folder: units(folder), seen, complete: here, here };
+        library.add_folder(units(r"E:\DCIM"));
+        library.merge_all(vec![look(r"E:\DCIM", vec![seen(r"E:\DCIM\a.jpg", 10, 1), seen(r"E:\DCIM\b.jpg", 20, 2)], true)]);
+        let (a, b) = (at(&library, r"E:\DCIM\a.jpg").id, at(&library, r"E:\DCIM\b.jpg").id);
+        library.get_mut(a).unwrap().favorite = true;
+        library.add_folder(units(r"F:\DCIM"));
+        // b hat inzwischen einen anderen Inhalt, das ist ein neues Bild.
+        library.merge_all(vec![look(r"E:\DCIM", vec![], false), look(r"F:\DCIM", vec![seen(r"F:\DCIM\a.jpg", 10, 1), seen(r"F:\DCIM\b.jpg", 21, 2)], true)]);
+        assert!(library.photos.len() == 3 && library.get(a).unwrap().favorite && library.get(a).unwrap().path == units(r"F:\DCIM\a.jpg"));
+        assert!(library.get(b).unwrap().path == units(r"E:\DCIM\b.jpg"));
+        // Zwei neue Laufwerke mit demselben Bild: Eins übernimmt den Eintrag, das andere wird ein neues Bild.
+        let mut two = library.clone();
+        two.merge_all(vec![look(r"F:\DCIM", vec![], false), look(r"G:\DCIM", vec![seen(r"G:\DCIM\a.jpg", 10, 1)], true), look(r"H:\DCIM", vec![seen(r"H:\DCIM\a.jpg", 10, 1)], true)]);
+        assert!(two.photos.len() == 4 && [r"G:\DCIM\a.jpg", r"H:\DCIM\a.jpg"].iter().all(|path| two.photos.iter().any(|photo| photo.path == units(path))));
+        // Eine Kopie an anderer Stelle nimmt dem abgezogenen Stick nichts weg, und zwei Laufwerke zugleich sind zwei Sticks.
+        library.merge_all(vec![look(r"E:\DCIM", vec![], false), look(r"F:\DCIM", vec![], false), look(r"C:\Bilder", vec![seen(r"C:\Bilder\a.jpg", 10, 1)], true)]);
+        assert!(library.photos.len() == 4 && library.get(a).unwrap().path == units(r"F:\DCIM\a.jpg"));
+        library.merge_all(vec![look(r"F:\DCIM", vec![seen(r"F:\DCIM\a.jpg", 10, 1)], true), look(r"G:\DCIM", vec![seen(r"G:\DCIM\a.jpg", 10, 1)], true)]);
+        assert!(library.get(a).unwrap().path == units(r"F:\DCIM\a.jpg") && library.photos.iter().any(|photo| photo.path == units(r"G:\DCIM\a.jpg")));
     }
     #[test]
     fn changed_file_is_read_again() {

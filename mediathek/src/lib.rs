@@ -19,7 +19,7 @@ pub mod time;
 pub mod view;
 pub mod write;
 
-pub use library::{Album, Library, Photo, Seen, Where};
+pub use library::{Album, Library, Look, Photo, Seen, Where};
 pub use recipe::Recipe;
 /// Ein Pfad in UTF-16, ohne 0 am Ende
 pub type Path = alloc::vec::Vec<u16>;

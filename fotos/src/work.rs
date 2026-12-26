@@ -6,7 +6,7 @@ use alloc::{boxed::Box, collections::{BTreeMap, BTreeSet}, format, string::Strin
 use client::{kernel32::*, last_error, Found, NO_HANDLE};
 use core::sync::atomic::{AtomicU32, Ordering::SeqCst};
 use grafik::png::Picture;
-use mediathek::{head::{self, Head, Kind}, state::amount, store, time, Library, Moment, Path, Photo, Recipe, Seen};
+use mediathek::{head::{self, Head, Kind}, state::amount, store, time, Library, Look, Moment, Path, Photo, Recipe, Seen};
 use ordner::names::{folded, free, join, name, units};
 use papierkorb::{ended, size_of};
 
@@ -89,6 +89,10 @@ fn local(time: u64) -> Moment {
 pub unsafe fn exists(path: &[u16]) -> bool {
     GetFileAttributesW(ended(path).as_ptr()) != u32::MAX
 }
+/// Ist das Laufwerk da, auf dem das liegt?
+pub unsafe fn has_drive(path: &[u16]) -> bool {
+    path.get(..3).is_some_and(|root| exists(root))
+}
 /// Was unter einem Ordner liegt. `whole` wird falsch, sobald sich etwas nicht lesen lässt.
 struct Walk {
     seen: Vec<Seen>,
@@ -130,8 +134,7 @@ pub unsafe fn around(path: &[u16]) -> Vec<Seen> {
     ordner::names::parent(path).map_or(Vec::new(), |folder| walk(&folder, false).seen)
 }
 pub struct Scan {
-    /// Ordner, was darin liegt, ob alles zu lesen war und ob es ihn gerade gibt
-    pub folders: Vec<(Path, Vec<Seen>, bool, bool)>,
+    pub folders: Vec<Look>,
     /// Liegen nicht mehr im Papierkorb
     pub left: Vec<u32>,
     pub others: usize,
@@ -145,10 +148,10 @@ pub fn scan(window: u64, library: &Library) {
             let here = exists(&folder);
             let walk = walk(&folder, true);
             others += walk.others;
-            (folder, walk.seen, walk.whole && here, here)
+            Look { folder, seen: walk.seen, complete: walk.whole && here, here }
         }).collect();
         // Fehlt das ganze Laufwerk, sagt das nichts über den Papierkorb darauf.
-        let left = bin.into_iter().filter(|(_, path)| !exists(path) && path.get(..3).is_some_and(|root| exists(root))).map(|one| one.0).collect();
+        let left = bin.into_iter().filter(|(_, path)| !exists(path) && has_drive(path)).map(|one| one.0).collect();
         send(window, SCANNED, Scan { folders, left, others });
     });
 }
