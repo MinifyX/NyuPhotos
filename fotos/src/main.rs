@@ -22,7 +22,7 @@ use gui::{high, low, wide, *};
 use mediathek::{state::{amount, Job, State, Thumb, LOOSE}, view, Library, Path, Where};
 use ordner::names::{join, text, units};
 use papierkorb::ended;
-use work::{Heads, Large, Opening, Scan, Small, Store};
+use work::{Heads, Large, Opening, Order, Scan, Small, Store};
 
 #[bridge::import]
 #[link(name = "user32", kind = "raw-dylib")]
@@ -66,8 +66,12 @@ const CLASS: &str = "NyuFotos";
 const NAME: &str = "Fotos";
 /// Speichert, was sich geändert hat, kurz danach und nicht nach jedem Klick.
 const SAVE: u64 = 1;
-/// So viele Vorschaubilder entstehen gleichzeitig.
-const TOGETHER: usize = 3;
+/// Kurz nach dem ersten neuen Vorschaubild zeichnen, damit mehrere auf einmal erscheinen.
+const SHOW: u64 = 2;
+/// So viele Millisekunden wartet ein Zeichnen höchstens auf Fertiges aus dem Vorrat, bevor es graue Flächen zeigt. Am Anfang ist das
+/// Fenster noch gar nicht zu sehen, da darf es länger dauern.
+const PATIENCE: u64 = 50;
+const FIRST_PATIENCE: u64 = 200;
 const PICTURES: i32 = 0x27;
 const LOCAL: i32 = 0x1c;
 
@@ -79,8 +83,7 @@ struct App {
     real: (i32, i32),
     surface: Surface,
     frame: Vec<u32>,
-    /// Vorschaubilder, die gerade entstehen, und solche, die gerade nicht zu bekommen sind
-    asked: BTreeSet<u32>,
+    /// Vorschaubilder, die gerade nicht zu bekommen sind
     failed: BTreeSet<u32>,
     dirty: bool,
     /// Wann zuletzt durchgesehen wurde, und ob das gerade läuft
@@ -299,21 +302,48 @@ impl App {
         }
         self.failed.clear();
         self.state.busy = false;
+        self.state.reading = self.state.library.photos.iter().any(|photo| !photo.known && photo.place == Where::Here && photo.home.is_some());
         self.state.moved();
         let photos: Vec<_> = self.state.library.photos.iter().filter(|photo| photo.place == Where::Here && photo.home.is_some()).cloned().collect();
-        if photos.iter().any(|photo| !photo.known) {
-            self.state.busy = true;
-        }
-        work::fill(window, photos, self.store.folder.clone());
+        self.state.busy = self.state.reading;
+        work::fill(window, photos);
         if core::mem::take(&mut self.again) {
             self.scan(window);
         }
     }
-    unsafe fn small(&mut self, window: u64, small: Small) {
-        if small.seen {
-            self.asked.remove(&small.id);
+    /// Übernimmt alle fertigen Vorschaubilder. Liefert, ob davon etwas zu sehen ist.
+    unsafe fn arrived(&mut self, window: u64) -> bool {
+        let (mut seen, mut changed) = (false, false);
+        for small in work::collect() {
+            seen |= small.picture.is_some() && self.state.is_seen(small.id);
+            changed |= self.small(small);
         }
-        let Some(photo) = self.state.library.get_mut(small.id).filter(|photo| photo.changed == small.changed) else { return };
+        self.state.tidy();
+        if changed {
+            self.touch(window);
+            self.state.refresh();
+        }
+        seen || changed
+    }
+    /// Bestellt, was fehlt, und wartet kurz, wenn es gleich aus dem Vorrat kommt. So sind beim Rollen keine grauen Flächen zu sehen.
+    unsafe fn settle(&mut self, window: u64, patience: u64) {
+        self.arrived(window);
+        let orders = self.state.wanted().into_iter().filter(|wish| !self.failed.contains(&wish.id))
+            .filter_map(|wish| Some(Order { photo: self.state.photo(wish.id)?.clone(), width: wish.width, height: wish.height, grey: wish.grey })).collect();
+        work::plan(orders);
+        let end = GetTickCount64() + patience;
+        while work::is_looking() {
+            let now = GetTickCount64();
+            if now >= end {
+                break;
+            }
+            work::wait((end - now) as u32);
+        }
+        self.arrived(window);
+    }
+    /// Liefert, ob sich am Verzeichnis etwas geändert hat.
+    fn small(&mut self, small: Small) -> bool {
+        let Some(photo) = self.state.library.get_mut(small.id).filter(|photo| photo.changed == small.changed) else { return false };
         let mut changed = false;
         if let Some(real) = small.real.filter(|&real| real != (photo.width, photo.height)) {
             (photo.width, photo.height, changed) = (real.0, real.1, true);
@@ -323,16 +353,13 @@ impl App {
         }
         if let Some(picture) = small.picture {
             self.state.thumbs.insert(small.id, Thumb { picture, changed: small.changed, recipe: small.recipe });
-            self.state.tidy();
-        } else if small.seen && !small.broken {
+        } else if small.wanted && !small.broken {
             self.failed.insert(small.id);
         }
-        if changed {
-            self.touch(window);
-            self.state.refresh();
-        }
+        changed
     }
     unsafe fn paint(&mut self, window: u64) {
+        self.settle(window, PATIENCE);
         let mut paint = Paint::default();
         let dc = BeginPaint(window, &mut paint);
         let (width, height) = self.real;
@@ -349,18 +376,6 @@ impl App {
             SetDIBitsToDevice(dc.into(), 0, 0, width as u32, height as u32, 0, 0, 0, height as u32, self.frame.as_ptr(), &info, 0);
         }
         EndPaint(window, &paint);
-        for (id, width, height) in self.state.wanted() {
-            if self.asked.len() >= TOGETHER {
-                break;
-            }
-            if self.failed.contains(&id) || self.asked.contains(&id) {
-                continue;
-            }
-            if let Some(photo) = self.state.photo(id) {
-                work::ask_small(window, photo.clone(), width, height, self.store.folder.clone());
-                self.asked.insert(id);
-            }
-        }
     }
     unsafe fn show_file(&mut self, path: &str) {
         let path = path.trim().trim_matches('"');
@@ -462,6 +477,12 @@ unsafe extern "system" fn proc(window: u64, message: u32, first: u64, second: i6
             }
         }
         // WM_TIMER
+        0x113 if first == SHOW => {
+            KillTimer(window, SHOW);
+            if !app.arrived(window) {
+                return 0;
+            }
+        }
         0x113 => app.save(window),
         // WM_MOUSEMOVE
         0x200 => {
@@ -513,10 +534,14 @@ unsafe extern "system" fn proc(window: u64, message: u32, first: u64, second: i6
                 app.state.library.learn(id, changed, head);
             }
             app.state.busy = app.scanning || more;
+            app.state.reading = more;
             app.touch(window);
             app.state.refresh();
         }
-        work::SMALL => app.small(window, take(second)),
+        work::SMALL => {
+            SetTimer(window, SHOW, 10, 0);
+            return 0;
+        }
         work::LARGE => {
             let large: Large = take(second);
             app.state.loaded(large.id, large.picture, large.real, large.full);
@@ -604,14 +629,19 @@ unsafe fn open(wanted: &str) -> u32 {
     }
     let mut state = State::new(library, work::now());
     state.notice = notice;
+    // Was noch niemand gelesen hat, zeigt erst das Durchsehen.
+    state.reading = true;
+    state.refresh();
     let client = size(window);
     state.resize(client.width(), client.height(), scale);
-    let app = Box::into_raw(Box::new(App { state, store, cache: TextCache::new(), real: (client.width(), client.height()), surface: Surface::default(), frame: Vec::new(), asked: BTreeSet::new(), failed: BTreeSet::new(),
-        dirty: false, looked: 0, scanning: false, again: false, tracking: false }));
+    work::prepare(window, store.folder.clone());
+    let app = Box::into_raw(Box::new(App { state, store, cache: TextCache::new(), real: (client.width(), client.height()), surface: Surface::default(), frame: Vec::new(), failed: BTreeSet::new(),
+        dirty: false, looked: GetTickCount64(), scanning: false, again: false, tracking: false }));
     SetWindowLongPtrW(window, -21, app as i64);
     (*app).scan(window);
     (*app).show_file(wanted);
     (*app).run(window);
+    (*app).settle(window, FIRST_PATIENCE);
     ShowWindow(window, 5);
     let mut message = [0; 6];
     while GetMessageW(&mut message, 0, 0, 0) > 0 {
