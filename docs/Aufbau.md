@@ -36,21 +36,29 @@ Dieses Crate kennt weder Fenster noch Dateien. Es bekommt Eingaben, Zeit und Bil
 | --- | --- |
 | `main.rs` | Start, Fenster, Nachrichten von Windows, Aufträge |
 | `work.rs` | alles, was dauern kann, in eigenen Threads: Durchsehen, Vorschaubilder, Import, Kopien |
-| `cell.rs` | entpackt Bilder in einem eigenen Prozess |
+| `cell.rs` | der abgeschottete Prozess: entpackt Bilder und liest Maße und Aufnahmezeit |
+| `probe.rs` | prüft die Abschottung von innen, nur im Prüfbau |
 | `build.rs` | erzeugt beim Bauen Symbol, Angaben zur Fassung und Manifest |
 
 Das Programm benutzt weder die Standardbibliothek von Rust noch die Laufzeitbibliothek von C. Es ruft Windows direkt auf. Es läuft nur einmal: Ein zweiter Start holt das offene Fenster nach vorn und reicht den Pfad weiter.
 
 ### Bilder in einem eigenen Prozess
 
-Bilder kommen von überall her und können kaputt oder böswillig sein. Deshalb entpackt das Fenster fremde Bilder nie selbst. Für jedes Bild startet die App sich noch einmal mit `/entpacken`. Dieser Prozess
+Bilder kommen von überall her und können kaputt oder böswillig sein. Deshalb wertet das Fenster fremde Bilddateien nie selbst aus, auch nicht ihre Maße und die Aufnahmezeit. Dafür startet die App sich noch einmal:
 
-- bekommt nur die geöffnete Datei und eine Leitung für das Ergebnis,
-- läuft ohne Sonderrechte auf der niedrigen Stufe von Windows, auf der er in die Ordner des Benutzers nicht schreiben darf,
-- darf keine weiteren Programme starten,
-- hat Grenzen für Speicher und Zeit.
+- mit `/entpacken` für jedes Bild einzeln
+- mit `/kopf` für Maße und Aufnahmezeit. Dieser Prozess liest bis zu 50 Dateien nacheinander, dann löst ihn ein neuer ab. Das Fenster schickt ihm nur die Bytes: meist die ersten 256 KB, bei WebP, AVIF und TIFF manchmal die ganze Datei bis 64 MB.
 
-Stürzt er ab, fehlt nur dieses eine Bild. Auch seine Antwort prüft die App, bevor sie sie benutzt. Im Fenster selbst werden nur die Vorschaubilder entpackt, die die App geschrieben hat. Maße und Aufnahmezeit liest es selbst aus der Datei, dafür wird kein Bild entpackt. Meist reicht der Anfang mit 256 KB. Stehen die Angaben bei WebP, AVIF oder TIFF weiter hinten, liest es die ganze Datei, aber nur bis 64 MB.
+Beide sind gleich abgeschottet:
+
+- Sie bekommen genau zwei Handles: eines zum Lesen und eines für die Antwort.
+- Ihr Zugang verbietet nur noch. Benutzer und Gruppen erlauben nichts mehr, und jeder Zugriff müsste zusätzlich `S-1-0-0` („Niemand“) erlaubt sein. Das ist er nirgends. Der Prozess öffnet damit keine Datei, keinen Schlüssel der Registrierung und keinen anderen Prozess.
+- Sie laufen auf der niedrigen Stufe von Windows, ohne Sonderrechte und in einem AppContainer ohne Fähigkeiten. Der sperrt auch das Netz, denn dort zählt der Zugang allein nicht.
+- Sie entstehen gleich in einem Job. Er begrenzt Speicher und Zeit, verbietet weitere Prozesse und beendet sie zusammen mit der App.
+
+Mit einem solchen Zugang ließe sich nicht einmal eine Bibliothek von Windows laden. Deshalb startet der Prozess angehalten, und sein erster Thread trägt beim Laden einen etwas stärkeren Zugang. Den legt er ab, bevor er das erste Byte einer Datei liest, prüft das Ergebnis und meldet sich erst dann bereit. Klappt etwas davon nicht, gibt es kein Bild. Einen schwächeren Ersatzweg gibt es nicht. Was der Prozess danach braucht, muss also schon beim Start geladen sein.
+
+Stürzt er ab, hängt er oder antwortet er Unsinn, fehlt nur dieses eine Bild oder seine Angaben. Seine Antwort prüft die App, bevor sie sie benutzt. Im Fenster selbst werden nur die Vorschaubilder entpackt, die die App geschrieben hat.
 
 ## Die Dateien der Mediathek
 

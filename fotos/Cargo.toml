@@ -8,6 +8,10 @@ license.workspace = true
 name = "fotos"
 test = false
 
+[features]
+# Nur zum Prüfen der Abschottung, siehe docs/Bauen-und-Testen.md. Steckt nie in einer Fassung.
+pruefbau = []
+
 [dependencies]
 bridge = { workspace = true }
 nt = { workspace = true }

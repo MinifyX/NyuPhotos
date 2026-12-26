@@ -10,8 +10,9 @@ pub const MOST: usize = 256 << 10;
 /// TIFF, WebP und AVIF dürfen ihre Angaben ans Ende schreiben, bis zu dieser Größe wird dafür alles gelesen.
 /// shortcut: In größeren mit Angaben am Ende fehlt die Aufnahmezeit, dann gilt die der Datei. Sonst müsste das Lesen in der Datei springen.
 pub const MOST_WHOLE: usize = 64 << 20;
+/// Vergleicht nur die ersten Bytes, denn das läuft im Fenster. Ob nach `ftyp` wirklich ein AVIF kommt, zeigt sich beim Lesen.
 pub fn needs_whole(data: &[u8]) -> bool {
-    tiff::is_tiff(data) || webp::is_webp(data) || avif::is_avif(data)
+    tiff::is_tiff(data) || webp::is_webp(data) || data.get(4..8) == Some(b"ftyp")
 }
 
 #[derive(Default, Clone, Copy, PartialEq, Debug)]
@@ -20,6 +21,33 @@ pub struct Head {
     pub width: u32,
     pub height: u32,
     pub taken: Option<Moment>,
+}
+/// So lang ist jede Antwort des Prozesses, der fremde Dateien liest: Nummer, Art, Breite, Höhe, Zeit
+pub const ANSWER: usize = 24;
+/// Länger ist keine Seite. JPEG kann nicht mehr, und Größeres entpackt „Fotos“ nicht.
+const MOST_SIDE: u32 = 65_535;
+pub fn answer(number: u32, head: Option<Head>) -> [u8; ANSWER] {
+    let (kind, head) = (head.map_or(0, |head| 1 + u32::from(head.taken.is_some())), head.unwrap_or_default());
+    let mut out = [0; ANSWER];
+    for (place, value) in out.chunks_exact_mut(4).zip([number, kind, head.width, head.height]) {
+        place.copy_from_slice(&value.to_le_bytes());
+    }
+    out[16..].copy_from_slice(&head.taken.unwrap_or(0).to_le_bytes());
+    out
+}
+/// Der andere Prozess kann einer Datei zum Opfer gefallen sein. `None`, wenn das keine Antwort auf diese Nummer ist. Unsinnige Maße und
+/// Zeiten fallen weg.
+pub fn check(data: &[u8; ANSWER], number: u32) -> Option<Option<Head>> {
+    let [found, kind, width, height] = core::array::from_fn(|i| u32::from_le_bytes(data[4 * i..4 * i + 4].try_into().unwrap()));
+    if found != number || kind > 2 {
+        return None;
+    }
+    let fits = |side| (1..=MOST_SIDE).contains(&side);
+    let (width, height) = if fits(width) && fits(height) { (width, height) } else { (0, 0) };
+    // Dieselben Jahre, die auch in den Angaben der Kamera gelten
+    let years = time::moment([1800, 1, 1, 0, 0, 0])..=time::moment([9999, 12, 31, 23, 59, 59]);
+    let taken = Some(i64::from_le_bytes(data[16..].try_into().unwrap())).filter(|_| kind == 2).filter(|&taken| years.contains(&Some(taken)));
+    Some((kind > 0).then_some(Head { width, height, taken }))
 }
 /// Was davon „Fotos“ zeigen kann, und was es nur kennt
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -193,6 +221,28 @@ mod tests {
             read(&data);
             profile(&data);
         }
+    }
+    /// Was gelogen ist, kommt nicht durch, und keine Antwort gilt für eine andere Datei.
+    #[test]
+    fn answers() {
+        let taken = time::moment([2026, 7, 1, 12, 30, 0]);
+        for head in [None, Some(Head::default()), Some(Head { width: 65_535, height: 1, taken: None }), Some(Head { width: 24, height: 40, taken })] {
+            assert_eq!(check(&answer(7, head), 7), Some(head));
+            assert_eq!(check(&answer(7, head), 8), None);
+        }
+        let bent = |width, height, taken| check(&answer(1, Some(Head { width, height, taken })), 1).unwrap().unwrap();
+        for (width, height) in [(0, 5), (5, 0), (65_536, 5), (5, u32::MAX)] {
+            assert_eq!(bent(width, height, taken), Head { width: 0, height: 0, taken });
+        }
+        for taken in [i64::MIN, i64::MAX, -6_000_000_000, 260_000_000_000] {
+            assert_eq!(bent(4, 3, Some(taken)), Head { width: 4, height: 3, taken: None });
+        }
+        assert!(bent(4, 3, time::moment([1800, 1, 1, 0, 0, 0])).taken.is_some() && bent(4, 3, time::moment([9999, 12, 31, 23, 59, 59])).taken.is_some());
+        let mut data = answer(1, Some(Head { width: 4, height: 3, taken }));
+        data[4] = 3;
+        assert_eq!(check(&data, 1), None);
+        data[4] = 1;
+        assert_eq!(check(&data, 1), Some(Some(Head { width: 4, height: 3, taken: None })));
     }
     #[test]
     fn endings() {
