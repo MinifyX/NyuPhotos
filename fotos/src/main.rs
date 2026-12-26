@@ -13,7 +13,7 @@ mod work;
 use alloc::{boxed::Box, collections::BTreeSet, format, string::String, vec::Vec};
 use client::kernel32::*;
 use core::ptr::null;
-use grafik::{Point, Rect, Surface, TextCache};
+use grafik::{Point, Rect, Scale, Surface, TextCache};
 use gui::{high, low, wide, *};
 use mediathek::{state::{amount, Job, State, Thumb, LOOSE}, view, Library, Path, Where};
 use ordner::names::{join, text, units};
@@ -29,6 +29,7 @@ extern "system" {
     fn PostQuitMessage(code: i32);
     fn FindWindowW(class: *const u16, title: *const u16) -> u64;
     fn SetForegroundWindow(window: u64) -> i32;
+    fn GetDpiForWindow(window: u64) -> u32;
 }
 #[bridge::import]
 #[link(name = "gdi32", kind = "raw-dylib")]
@@ -70,6 +71,8 @@ struct App {
     state: State,
     store: Store,
     cache: TextCache,
+    /// Größe des Fensters in Punkten des Bildschirms
+    real: (i32, i32),
     surface: Surface,
     frame: Vec<u32>,
     /// Vorschaubilder, die gerade entstehen, und solche, die gerade nicht zu bekommen sind
@@ -89,6 +92,16 @@ unsafe fn app<'a>(window: u64) -> Option<&'a mut App> {
 }
 unsafe fn tell(window: u64, text: &str) {
     MessageBoxW(window, wide(text).as_ptr(), wide(NAME).as_ptr(), 0x30);
+}
+/// So viel feiner ist der Bildschirm. NyuOS vergrößert selbst und nennt immer 96.
+unsafe fn scale(window: u64) -> Scale {
+    Scale::new(GetDpiForWindow(window) as i32 * 100 / 96)
+}
+/// Der Teil des Hauptbildschirms, den die Taskleiste frei lässt
+unsafe fn work_area() -> Rect {
+    let mut area = Rect::default();
+    SystemParametersInfoW(0x30, 0, &mut area, 0);
+    area
 }
 unsafe fn update(window: u64) {
     InvalidateRect(window, null(), 0);
@@ -114,6 +127,10 @@ unsafe fn choose(window: u64, title: &str) -> Option<Path> {
     good.then(|| base::text::slice(path.as_ptr()).to_vec()).filter(|path| !path.is_empty())
 }
 impl App {
+    unsafe fn resize(&mut self, window: u64, width: i32, height: i32) {
+        self.real = (width, height);
+        self.state.resize(width, height, scale(window));
+    }
     unsafe fn touch(&mut self, window: u64) {
         if !core::mem::replace(&mut self.dirty, true) {
             SetTimer(window, SAVE, 1500, 0);
@@ -175,9 +192,8 @@ impl App {
                     self.state.moved();
                 }
                 Job::Load(id, full) => {
-                    let stage = self.state.stage();
                     if let Some(photo) = self.state.photo(id) {
-                        work::ask_large(window, photo, stage.width().max(stage.height()).clamp(64, 4096) as u32, full);
+                        work::ask_large(window, photo, self.state.stage_side(), full);
                     }
                 }
                 Job::SaveCopy(id) => {
@@ -314,10 +330,11 @@ impl App {
     unsafe fn paint(&mut self, window: u64) {
         let mut paint = Paint::default();
         let dc = BeginPaint(window, &mut paint);
-        let (width, height) = self.state.size;
+        let (width, height) = self.real;
         if self.surface.bounds() != Rect::new(0, 0, width, height) {
             self.surface = Surface::new(width, height, 0xffffff).unwrap_or_default();
         }
+        self.surface.set_scale(self.state.scale);
         if width > 0 && height > 0 && !self.surface.bounds().is_empty() {
             view::draw(&mut self.state, &mut self.surface, &mut self.cache);
             self.frame.clear();
@@ -367,8 +384,9 @@ unsafe fn full(path: &[u16]) -> Path {
     let length = GetFullPathNameW(ended(path).as_ptr(), 1024, buffer.as_mut_ptr(), core::ptr::null_mut()) as usize;
     if (1..1024).contains(&length) { buffer[..length].to_vec() } else { path.to_vec() }
 }
-fn point(second: i64) -> (i32, i32) {
-    (low(second), high(second))
+/// Stelle der Maus in den Punkten, in denen gezeichnet wird
+fn point(app: &App, x: i32, y: i32) -> (i32, i32) {
+    (app.state.scale.from(x), app.state.scale.from(y))
 }
 unsafe fn is_down(key: i32) -> bool {
     GetKeyState(key) < 0
@@ -389,7 +407,7 @@ unsafe extern "system" fn proc(window: u64, message: u32, first: u64, second: i6
         }
         // WM_SIZE, 1 = verkleinert
         5 => if first != 1 {
-            app.state.resize(low(second), high(second));
+            app.resize(window, low(second), high(second));
         },
         // WM_ACTIVATE: Inzwischen kann ein anderes Programm Bilder hinzugefügt haben.
         6 => {
@@ -406,9 +424,10 @@ unsafe extern "system" fn proc(window: u64, message: u32, first: u64, second: i6
         0x14 => return 1,
         // WM_GETMINMAXINFO: kleiner passt nicht alles hinein.
         0x24 => {
-            let smallest = (second as *mut i32).add(6);
-            smallest.write(840);
-            smallest.add(1).write(560);
+            let (smallest, scale, room) = ((second as *mut i32).add(6), scale(window), work_area());
+            // Stark vergrößert wäre das sonst mehr, als auf den Bildschirm passt.
+            smallest.write(scale.to(840).min(room.width()).max(840));
+            smallest.add(1).write(scale.to(560).min(room.height()).max(560));
             return 0;
         }
         // WM_COPYDATA: Noch einmal gestartet, mit einer Datei
@@ -444,7 +463,7 @@ unsafe extern "system" fn proc(window: u64, message: u32, first: u64, second: i6
             if !core::mem::replace(&mut app.tracking, true) {
                 TrackMouseEvent(&Track { size: size_of::<Track>() as u32, flags: 2, window, time: 0 });
             }
-            let (x, y) = point(second);
+            let (x, y) = point(app, low(second), high(second));
             if !app.state.hover(x, y) {
                 return 0;
             }
@@ -452,20 +471,32 @@ unsafe extern "system" fn proc(window: u64, message: u32, first: u64, second: i6
         // WM_LBUTTONDOWN, WM_LBUTTONUP, WM_LBUTTONDBLCLK
         0x201 | 0x203 => {
             SetCapture(window);
-            let (x, y) = point(second);
+            let (x, y) = point(app, low(second), high(second));
             if message == 0x203 { app.state.double(x, y) } else { app.state.press(x, y) }
         }
         0x202 => {
             ReleaseCapture();
-            let (x, y) = point(second);
+            let (x, y) = point(app, low(second), high(second));
             app.state.release(x, y, is_down(0x11));
         }
         // WM_MOUSEWHEEL, die Stelle gilt für den Bildschirm
         0x20a => {
             let mut at = Point { x: low(second), y: high(second) };
             ScreenToClient(window, &mut at);
-            app.state.wheel(high(first as i64), at.x, at.y);
-            app.state.hover(at.x, at.y);
+            let (x, y) = point(app, at.x, at.y);
+            app.state.wheel(high(first as i64), x, y);
+            app.state.hover(x, y);
+        }
+        // WM_DPICHANGED: auf einem anderen Bildschirm oder anders eingestellt. Windows schlägt vor, wo das Fenster dann liegt.
+        0x2e0 => {
+            let area = *(second as *const Rect);
+            // SWP_NOZORDER, SWP_NOACTIVATE
+            SetWindowPos(window, 0, area.left, area.top, area.width(), area.height(), 0x14);
+            // WM_SIZE kommt nur, wenn sich die Größe dabei ändert. Verkleinert ist hier nichts zu messen.
+            let client = size(window);
+            if client.width() > 0 {
+                app.resize(window, client.width(), client.height());
+            }
         }
         // WM_MOUSELEAVE
         0x2a3 => (app.tracking, app.state.hot) = (false, None),
@@ -547,20 +578,28 @@ unsafe fn open(wanted: &str) -> u32 {
     let new = Class { size: size_of::<Class>() as u32, style: 8, proc, class_extra: 0, window_extra: 0, instance: module, icon: icon(32),
         cursor: LoadCursorW(0, 32512 as *const u16), background: 0, menu: null(), name: class.as_ptr(), small_icon: icon(16) };
     RegisterClassExW(&new);
-    let mut area = Rect::default();
-    SystemParametersInfoW(0x30, 0, &mut area, 0);
-    let (width, height) = (1160.min(area.width() - 24), 800.min(area.height() - 16));
-    let (x, y) = (area.left + (area.width() - width) / 2, area.top + (area.height() - height) / 2);
+    let place = |scale: Scale| {
+        let area = work_area();
+        let (width, height) = (scale.to(1160).min(area.width() - 24), scale.to(800).min(area.height() - 16));
+        (area.left + (area.width() - width) / 2, area.top + (area.height() - height) / 2, width, height)
+    };
+    let (x, y, width, height) = place(Scale::ONE);
     // WS_OVERLAPPEDWINDOW
     let window = CreateWindowExW(0, class.as_ptr(), name.as_ptr(), 0xcf_0000, x, y, width, height, 0, 0, module, 0);
     if window == 0 {
         return 1;
     }
+    // Wie fein der Bildschirm ist, weiß erst das Fenster.
+    let scale = scale(window);
+    if scale != Scale::ONE {
+        let (x, y, width, height) = place(scale);
+        SetWindowPos(window, 0, x, y, width, height, 0x14);
+    }
     let mut state = State::new(library, work::now());
     state.notice = notice;
     let client = size(window);
-    state.resize(client.width(), client.height());
-    let app = Box::into_raw(Box::new(App { state, store, cache: TextCache::new(), surface: Surface::default(), frame: Vec::new(), asked: BTreeSet::new(), failed: BTreeSet::new(),
+    state.resize(client.width(), client.height(), scale);
+    let app = Box::into_raw(Box::new(App { state, store, cache: TextCache::new(), real: (client.width(), client.height()), surface: Surface::default(), frame: Vec::new(), asked: BTreeSet::new(), failed: BTreeSet::new(),
         dirty: false, looked: 0, scanning: false, again: false, tracking: false }));
     SetWindowLongPtrW(window, -21, app as i64);
     (*app).scan(window);

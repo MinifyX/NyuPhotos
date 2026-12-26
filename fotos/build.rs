@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Zeichnet das Symbol und legt es als Ressource bei, damit es im Startmenü und in der Taskleiste steht.
+//! Zeichnet das Symbol und legt es als Ressource bei, damit es im Startmenü und in der Taskleiste steht. Dazu kommen die Fassung und das
+//! Manifest, an dem Windows erkennt, womit das Programm umgehen kann.
 use grafik::{Canvas, Path, Rect, Surface};
 
 const SIDES: [i32; 6] = [16, 20, 24, 32, 48, 128];
@@ -52,6 +53,64 @@ fn entry(out: &mut Vec<u8>, kind: u16, number: u16, data: &[u8]) {
     out.resize(out.len().next_multiple_of(4), 0);
 }
 
+/// Ohne PerMonitorV2 vergrößert Windows das fertige Bild, und alles ist unscharf. Eine UTF-8-Codeseite steht mit Absicht nicht darin.
+const MANIFEST: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
+    <security>
+      <requestedPrivileges>
+        <requestedExecutionLevel level="asInvoker" uiAccess="false"/>
+      </requestedPrivileges>
+    </security>
+  </trustInfo>
+  <compatibility xmlns="urn:schemas-microsoft-com:compatibility.v1">
+    <application>
+      <!-- Windows 10 und 11 -->
+      <supportedOS Id="{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}"/>
+    </application>
+  </compatibility>
+  <application xmlns="urn:schemas-microsoft-com:asm.v3">
+    <windowsSettings>
+      <dpiAware xmlns="http://schemas.microsoft.com/SMI/2005/WindowsSettings">true/pm</dpiAware>
+      <dpiAwareness xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">PerMonitorV2</dpiAwareness>
+      <longPathAware xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">true</longPathAware>
+    </windowsSettings>
+  </application>
+</assembly>
+"#;
+
+/// VS_VERSIONINFO, zu sehen in den Eigenschaften der Datei
+fn version() -> Vec<u8> {
+    fn units(text: &str) -> Vec<u8> {
+        text.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect()
+    }
+    // Ein Knoten: Länge, Länge des Werts, Art (1 = Text), Name, Wert, weitere Knoten. Alles liegt auf Vielfachen von vier.
+    fn node(name: &str, kind: u16, count: usize, value: &[u8], children: &[Vec<u8>]) -> Vec<u8> {
+        let mut out = vec![0, 0];
+        out.extend((count as u16).to_le_bytes());
+        out.extend(kind.to_le_bytes());
+        out.extend(units(name));
+        for part in std::iter::once(value).chain(children.iter().map(Vec::as_slice)).filter(|part| !part.is_empty()) {
+            out.resize(out.len().next_multiple_of(4), 0);
+            out.extend(part);
+        }
+        let length = out.len() as u16;
+        out[..2].copy_from_slice(&length.to_le_bytes());
+        out
+    }
+    let text = env!("CARGO_PKG_VERSION");
+    let line = |name: &str, text: &str| node(name, 1, text.encode_utf16().count() + 1, &units(text), &[]);
+    let lines = [line("CompanyName", "MinifyX"), line("FileDescription", "Fotos"), line("FileVersion", text), line("InternalName", "NyuPhotos"),
+        line("LegalCopyright", "© MinifyX, GPL-3.0-or-later"), line("OriginalFilename", "NyuPhotos.exe"), line("ProductName", "NyuPhotos"), line("ProductVersion", text)];
+    let part = |text: &str| text.parse::<u32>().unwrap();
+    let (high, low) = (part(env!("CARGO_PKG_VERSION_MAJOR")) << 16 | part(env!("CARGO_PKG_VERSION_MINOR")), part(env!("CARGO_PKG_VERSION_PATCH")) << 16);
+    // VS_FIXEDFILEINFO: Kennung, Aufbau, zweimal die Fassung, Merkmale, NT, Programm
+    let fixed: Vec<u8> = [0xfeef_04bd, 0x1_0000, high, low, high, low, 0x3f, 0, 0x4_0004, 1, 0, 0, 0].into_iter().flat_map(u32::to_le_bytes).collect();
+    let texts = node("StringFileInfo", 1, 0, &[], &[node("040704b0", 1, 0, &[], &lines)]);
+    let languages = node("VarFileInfo", 1, 0, &[], &[node("Translation", 0, 4, &[7, 4, 0xb0, 4], &[])]);
+    node("VS_VERSION_INFO", 0, fixed.len(), &fixed, &[texts, languages])
+}
+
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     let (mut out, mut group) = (Vec::new(), vec![0u8, 0, 1, 0, SIDES.len() as u8, 0]);
@@ -64,6 +123,8 @@ fn main() {
         group.extend(number.to_le_bytes());
     }
     entry(&mut out, 14, 1, &group);
+    entry(&mut out, 16, 1, &version());
+    entry(&mut out, 24, 1, MANIFEST.as_bytes());
     let path = std::path::Path::new(&std::env::var("OUT_DIR").unwrap()).join("symbol.res");
     std::fs::write(&path, out).unwrap();
     println!("cargo:rustc-link-arg={}", path.display());

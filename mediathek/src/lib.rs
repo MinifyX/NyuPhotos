@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Alles an „Fotos“, was kein Betriebssystem braucht: das Verzeichnis der Mediathek, die Zeitleiste, das Rezept einer Bearbeitung und die
-//! ganze Ansicht. `windows/fotos` gibt nur Dateien, Zeit und Eingaben herein und zeigt das fertige Bild. Dadurch sieht es unter NyuOS und
+//! ganze Ansicht. `fotos` gibt nur Dateien, Zeit und Eingaben herein und zeigt das fertige Bild. Dadurch sieht es unter NyuOS und
 //! unter Windows gleich aus, und alles lässt sich ohne Fenster prüfen.
 #![no_std]
 extern crate alloc;

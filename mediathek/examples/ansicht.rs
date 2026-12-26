@@ -1,13 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Zeichnet die Ansichten von „Fotos“ ohne NyuOS, zum Ansehen: `cargo run -p mediathek --example ansicht -- BILDER ZIEL`. In BILDER liegen
-//! ein paar JPEG, in ZIEL entstehen Bilder im einfachen Format PPM.
-use grafik::{png::Picture, Surface, TextCache};
+//! Zeichnet die Ansichten von „Fotos“ ohne NyuOS, zum Ansehen: `cargo run -p mediathek --example ansicht -- BILDER ZIEL [PROZENT]`. In
+//! BILDER liegen ein paar JPEG, in ZIEL entstehen Bilder im einfachen Format PPM. PROZENT ist die Vergrößerung des Bildschirms.
+use grafik::{png::Picture, Scale, Surface, TextCache};
 use mediathek::{state::*, *};
 use std::fs;
 
 fn main() {
     let all: Vec<String> = std::env::args().collect();
-    let [_, from, to] = &all[..] else { panic!("Aufruf: ansicht BILDER ZIEL") };
+    let [_, from, to, percent @ ..] = &all[..] else { panic!("Aufruf: ansicht BILDER ZIEL [PROZENT]") };
+    let scale = Scale::new(percent.first().map_or(100, |percent| percent.parse().unwrap()));
     let mut files: Vec<_> = fs::read_dir(from).unwrap().map(|file| file.unwrap().path()).collect();
     files.sort();
     let pictures: Vec<Picture> = files.iter().map(|file| grafik::jpeg::read_up_to(&fs::read(file).unwrap(), 16_384).unwrap()).collect();
@@ -54,8 +55,8 @@ fn main() {
                 state.loaded(id, Some(copy), (picture.width as u32 * 2, picture.height as u32 * 2), full);
             }
         }
-        let (width, height) = state.size;
-        let mut surface = Surface::new(width, height, 0).unwrap();
+        let mut surface = Surface::scaled(state.size.0, state.size.1, scale, 0).unwrap();
+        let (width, height) = (surface.bounds().width(), surface.bounds().height());
         view::draw(state, &mut surface, &mut cache);
         let begun = std::time::Instant::now();
         view::draw(state, &mut surface, &mut cache);
@@ -64,7 +65,7 @@ fn main() {
         (0..height).for_each(|y| out.extend(surface.read(y).iter().flat_map(|color| [16, 8, 0].map(|shift| (color >> shift) as u8))));
         fs::write(std::path::Path::new(to).join(format!("{name}.ppm")), out).unwrap();
     };
-    state.resize(1120, 760);
+    state.resize(scale.to(1120), scale.to(760), scale);
     shot(&mut state, "1-tage");
     let ids = state.list.clone();
     state.hot = Some(Act::Tile(ids[2]));
@@ -102,6 +103,6 @@ fn main() {
         state.typing = true;
         state.letter(c);
     });
-    state.resize(820, 520);
+    state.resize(scale.to(820), scale.to(520), scale);
     shot(&mut state, "9-schmal");
 }

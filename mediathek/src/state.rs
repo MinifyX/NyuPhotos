@@ -2,7 +2,7 @@
 //! Was das Fenster gerade zeigt und was Maus und Tastatur daran ändern. Was nur das Betriebssystem kann, steht danach als Auftrag in `jobs`.
 use crate::{field::{Field, Key}, head, library::*, line::{self, Content, Row, Span}, paint::Hit, recipe::*, time, Moment, Path, Recipe};
 use alloc::{collections::{BTreeMap, BTreeSet}, format, string::String, vec::Vec};
-use grafik::{png::Picture, Rect};
+use grafik::{png::Picture, Rect, Scale};
 
 /// Fotos, die nicht zur Mediathek gehören, aber von hier geöffnet wurden, haben Nummern ab hier.
 pub const LOOSE: u32 = 0xf000_0000;
@@ -119,8 +119,10 @@ pub struct State {
     pub library: Library,
     pub loose: Vec<Photo>,
     pub now: Moment,
-    /// Breite und Höhe des Fensters
+    /// Breite und Höhe des Fensters. Wie alles hier in den Punkten, in denen gezeichnet wird, nicht in denen des Bildschirms.
     pub size: (i32, i32),
+    /// So viel feiner ist der Bildschirm.
+    pub scale: Scale,
     pub place: Place,
     pub span: Span,
     pub search: Field,
@@ -168,7 +170,7 @@ impl State {
     pub fn new(library: Library, now: Moment) -> Self {
         let mut library = library;
         library.settle();
-        let mut state = State { library, loose: Vec::new(), now, size: (1080, 720), place: Place::All, span: Span::Days, search: Field::default(), typing: false, name: Field::default(),
+        let mut state = State { library, loose: Vec::new(), now, size: (1080, 720), scale: Scale::ONE, place: Place::All, span: Span::Days, search: Field::default(), typing: false, name: Field::default(),
             chosen: BTreeSet::new(), cursor: None, list: Vec::new(), rows: Vec::new(), counts: Vec::new(), scroll: 0, viewer: None, ask: None, hot: None, focus: None, keys: false, hits: Vec::new(),
             jobs: Vec::new(), thumbs: BTreeMap::new(), busy: true, away: BTreeSet::new(), others: 0, notice: String::new(), held: None, pressed: None };
         state.refresh();
@@ -252,9 +254,11 @@ impl State {
         let top = i64::from(self.scroll) * i64::from(grid.height() - height) / i64::from(length - grid.height());
         Some(Rect::sized(grid.right - 11, grid.top + top as i32, 8, height))
     }
-    pub fn resize(&mut self, width: i32, height: i32) {
-        if self.size != (width, height) {
-            self.size = (width, height);
+    /// Größe des Fensters in Punkten des Bildschirms
+    pub fn resize(&mut self, width: i32, height: i32, scale: Scale) {
+        let size = (scale.covering(width), scale.covering(height));
+        if (self.size, self.scale) != (size, scale) {
+            (self.size, self.scale) = (size, scale);
             self.refresh();
             if let Some(viewer) = &mut self.viewer {
                 viewer.pan = (0, 0);
@@ -268,6 +272,10 @@ impl State {
     /// Wo das Bild liegen darf
     pub fn stage(&self) -> Rect {
         Rect::new(64, 24, self.size.0 - SIDE - 64, self.size.1 - 84)
+    }
+    /// So groß muss das Bild dafür höchstens sein.
+    pub fn stage_side(&self) -> u32 {
+        self.scale.to(self.stage().width().max(self.stage().height())).clamp(64, 4096) as u32
     }
     pub fn open(&mut self, id: u32) {
         self.viewer = Some(Viewer { id, raw: None, shown: None, failed: false, zoom: 100, pan: (0, 0), original: false, draft: None });
@@ -307,7 +315,7 @@ impl State {
         let (wide, high) = (i64::from(shown.width.max(1)), i64::from(shown.height.max(1)));
         let recipe = if viewer.original || viewer.draft.is_some() { Recipe { turns: viewer.draft.unwrap_or_default().turns, ..Recipe::default() } } else { photo.recipe };
         let real = if photo.width > 0 { recipe.size(photo.width, photo.height) } else { (shown.width as u32, shown.height as u32) };
-        let width = i64::from(stage.width().max(1)).min(i64::from(stage.height().max(1)) * wide / high).min(i64::from(real.0)).max(1);
+        let width = i64::from(stage.width().max(1)).min(i64::from(stage.height().max(1)) * wide / high).min(i64::from(self.scale.from(real.0 as i32))).max(1);
         let width = width * i64::from(viewer.zoom) / 100;
         let (width, height) = (width as i32, (width * high / wide).max(1) as i32);
         Some(Rect::sized(stage.left + (stage.width() - width) / 2 + viewer.pan.0, stage.top + (stage.height() - height) / 2 + viewer.pan.1, width, height))
@@ -817,13 +825,14 @@ impl State {
         self.open(LOOSE + at as u32);
     }
     /// Diese Bilder sind zu sehen, ihr Vorschaubild fehlt aber oder passt nicht mehr: Nummer, Breite, Höhe
+    /// Vorschaubilder, die fehlen, und wie viele Punkte des Bildschirms sie füllen
     pub fn wanted(&self) -> Vec<(u32, i32, i32)> {
         let room = self.frame().grid.height();
         if self.viewer.is_some() {
             return Vec::new();
         }
         self.rows.iter().filter(|row| row.top + row.height > self.scroll && row.top < self.scroll + room).filter_map(|row| match &row.content {
-            Content::Tiles(tiles) => Some(tiles.iter().map(|tile| (tile.id, tile.width, row.height))),
+            Content::Tiles(tiles) => Some(tiles.iter().map(|tile| (tile.id, self.scale.to(tile.width), self.scale.to(row.height)))),
             Content::Title(..) => None,
         }).flatten().filter(|&(id, width, height)| {
             let Some(photo) = self.photo(id).filter(|photo| !photo.broken) else { return false };
@@ -876,7 +885,7 @@ mod tests {
             let seen = (0..40u64).map(|i| Seen { path: units(&format!(r"C:\Bilder\Bild {i:02}.jpg")), size: 100 + i, changed: i, local: now - (39 - i as i64) * time::DAY }).collect();
             library.merge(&units(r"C:\Bilder"), seen, true);
             let mut window = Window(State::new(library, now), Surface::new(1000, 700, 0).unwrap(), TextCache::new());
-            window.0.resize(1000, 700);
+            window.0.resize(1000, 700, Scale::ONE);
             window.draw();
             window
         }
@@ -1064,13 +1073,43 @@ mod tests {
         assert!(seen.contains(&Act::Import) && seen.contains(&Act::Span(Span::Years)) && seen.contains(&Act::AddFolder) && seen.contains(&Act::Search));
         // Winzig und leer darf es auch sein.
         for (width, height) in [(1, 1), (300, 90), (820, 400)] {
-            window.0.resize(width, height);
+            window.0.resize(width, height, Scale::ONE);
             window.1 = Surface::new(width, height, 0).unwrap();
             window.draw();
             window.0.act(Act::NewAlbum, false);
             window.draw();
             window.0.act(Act::No, false);
         }
+    }
+    #[test]
+    fn fine_screens() {
+        let mut window = Window::new();
+        for percent in [100, 125, 150, 200] {
+            let scale = Scale::new(percent);
+            window.0.resize(scale.to(1000), scale.to(700), scale);
+            assert_eq!(window.0.size, (1000, 700));
+            // Jedes Vorschaubild passt danach genau, sonst würde es immer wieder verlangt.
+            let wanted = window.0.wanted();
+            assert!(!wanted.is_empty());
+            for (id, width, height) in wanted {
+                let photo = window.0.photo(id).unwrap();
+                let thumb = Thumb { picture: Picture { width, height, pixels: vec![0; (width * height) as usize] }, changed: photo.changed, recipe: photo.recipe };
+                window.0.thumbs.insert(id, thumb);
+            }
+            assert!(window.0.wanted().is_empty());
+        }
+        let id = window.0.list[0];
+        window.0.open(id);
+        window.jobs();
+        assert_eq!(window.0.stage_side(), 2 * 592);
+        // Ein kleines Bild bleibt Punkt für Punkt, wie es ist.
+        window.0.loaded(id, Some(Picture { width: 300, height: 200, pixels: vec![0; 60_000] }), (300, 200), false);
+        let area = window.0.picture_area().unwrap();
+        assert_eq!((area.width(), area.height()), (150, 100));
+        // Auch bei gleicher Größe braucht ein anderer Bildschirm ein anderes Bild.
+        window.jobs();
+        window.0.resize(1000, 700, Scale::ONE);
+        assert_eq!((window.0.size, window.jobs()), ((1000, 700), vec![Job::Load(id, false)]));
     }
     #[test]
     fn copies_get_a_free_name() {

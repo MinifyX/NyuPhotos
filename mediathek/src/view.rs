@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Zeichnet das ganze Fenster, nach dem Entwurf `uebergabe/entwuerfe/fotos.png`.
+//! Zeichnet das ganze Fenster.
 use crate::{library::Where, line::{Content, Span}, paint::*, recipe::FULL, state::*, time};
 use alloc::{format, string::String, vec::Vec};
 use grafik::{sign::*, theme::*, Canvas, Rect, Surface, TextCache, BOLD, NORMAL};
