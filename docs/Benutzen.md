@@ -2,7 +2,7 @@
 
 ## Das Fenster
 
-Links stehen „Alle Fotos“, „Favoriten“, „Zuletzt gelöscht“, deine Alben und deine Ordner. In der Mitte liegt die Zeitleiste, das neueste Foto zuerst. Oben suchst du, wählst die Gliederung und importierst. Ganz unten stehen Meldungen und die Anzahl der Fotos.
+Links stehen „Alle Fotos“, „Favoriten“, „Zuletzt gelöscht“, deine Alben und deine Quellen. Mit Immich kommt „Personen“ dazu. In der Mitte liegt die Zeitleiste, das neueste Foto zuerst. Oben suchst du, wählst die Gliederung und importierst. Ganz unten stehen Meldungen und die Anzahl der Fotos.
 
 ## Zeitleiste
 
@@ -14,13 +14,46 @@ Die App sieht beim Start in deinen Ordnern nach, dazu wenn du zum Fenster zurüc
 
 ## Ordner
 
-Der Ordner „Bilder“ von Windows gehört immer dazu, samt Unterordnern. Mit „Ordner hinzufügen“ nimmst du weitere dazu. Die Bilder bleiben dabei, wo sie sind.
+Der Ordner „Bilder“ von Windows gehört immer dazu, samt Unterordnern. Mit „Quelle verbinden“ und „Ordner oder Laufwerk“ nimmst du weitere dazu. Die Bilder bleiben dabei, wo sie sind.
 
 Einen Ordner nimmst du mit dem Kreuz neben seinem Namen wieder heraus. Es erscheint, wenn die Maus auf dem Ordner steht. Gelöscht wird dabei nichts. „Bilder“ lässt sich nicht herausnehmen.
 
 Ziehst du einen Stick ab, steht am Ordner „Nicht angeschlossen“. Seine Fotos kannst du dann nicht öffnen. Alben, Favoriten und Bearbeitungen merkt sich die App, bis der Stick unter demselben Laufwerksbuchstaben zurück ist.
 
 Verschiebst du ein Foto innerhalb eines Ordners aus der Liste oder benennst es um, erkennt die App es wieder. Das klappt nicht, wenn sie es mit einem anderen verwechseln könnte. Verschiebst du es von einem Ordner der Liste in einen anderen, kann es als neues Foto gelten.
+
+## Immich verbinden
+
+Hast du einen eigenen [Immich](https://immich.app/)-Server, zeigt die App auch dessen Bilder. Sie liest dort nur und ändert nichts. Nötig ist Immich ab 3.2, geprüft ist die Anbindung mit 4.0.0.
+
+1. Lege in Immich in den Kontoeinstellungen unter „API-Schlüssel“ einen neuen Schlüssel an. Gib ihm nur die Rechte aus der Tabelle, mehr braucht die App nicht.
+2. Klicke in der App links auf „Quelle verbinden“ und dann auf „Immich“.
+3. Trage die Adresse ein, zum Beispiel `https://fotos.example.com`. Port und Unterpfad gehen auch, `/api` am Ende darf stehen oder fehlen.
+4. Füge den Schlüssel ein und klicke auf „Verbinden“.
+
+| Recht | Wofür |
+| --- | --- |
+| `asset.read` | Liste der Bilder und Suche |
+| `asset.view` | Vorschaubilder |
+| `asset.download` | Originale |
+| `album.read` | Alben |
+| `person.read` | Personen und ihre Gesichter |
+
+Fängt die Adresse mit `http://` an, ist die Verbindung nicht verschlüsselt. Die App warnt dich dann, bevor sie den Schlüssel abschickt. Traut Windows dem Zertifikat des Servers nicht, verbindet sie sich nicht. Bei einem selbst ausgestellten Zertifikat musst du dessen Aussteller erst in Windows als vertrauenswürdig eintragen.
+
+Danach stehen die Bilder zusammen mit deinen in „Alle Fotos“, sortiert nach der Aufnahmezeit. Unter „Quellen“ zeigt „Immich“ nur die vom Server, seine Alben stehen mit einer Wolke bei deinen.
+
+- Ein Bild, das hier und dort liegt, steht nur einmal da. Die App erkennt es am Inhalt, nicht am Namen.
+- Die **Wolke** auf einem Bild heißt: Es liegt nur bei Immich.
+- Rechts neben einem offenen Foto steht unter „Liegt hier“, wo es überall ist.
+- HEIC und RAW öffnet die App nicht selbst. Von Immich zeigt sie dann die große Vorschau und schreibt das dazu.
+- Von Videos siehst du Standbild und Dauer.
+- Archivierte, gesperrte und gelöschte Bilder von Immich zeigt die App nicht.
+- Favorit, Bearbeiten, Löschen und „Zum Album“ gibt es nur für Fotos auf deinem PC. Favoriten von Immich siehst du, ändern kannst du sie nur dort.
+
+Neues holt die App beim Start, alle 10 Minuten und wenn du F5 drückst. Ist der Server nicht da, steht das an der Quelle. Was die App schon kennt, bleibt dann sichtbar, und nichts davon gilt als gelöscht. Sie versucht es jede Minute wieder.
+
+Zum Trennen fährst du mit der Maus auf „Immich“ und klickst auf das Kreuz. Auf deinem PC verschwinden dann der Schlüssel und alles, was von Immich gespeichert ist. Auf dem Server bleibt alles, wie es ist. Den Schlüssel selbst löschst du bei Bedarf in Immich.
 
 ## Importieren
 
@@ -31,6 +64,8 @@ Was schon in der Mediathek ist, bleibt aus. Die App vergleicht dafür den Inhalt
 ## Suchen
 
 Gesucht wird in Namen, Ordnern, Alben und im Datum, zum Beispiel „Dezember 2026“ oder „Samstag“. Mit „favoriten“ findest du deine Favoriten. Tippst du mehrere Wörter, müssen alle passen.
+
+Bilder von Immich findest du auch über den Ort und die Namen der Personen. Dazu fragt die App Immich nach dem Inhalt, zum Beispiel „Hund am Strand“. Das klappt, wenn dort die intelligente Suche eingeschaltet ist. Dein Suchtext geht dafür nur an deinen eigenen Server.
 
 ## Auswählen, Favoriten und Alben
 
@@ -115,5 +150,8 @@ Deine Fotos bleiben in ihren Ordnern. Alles andere liegt unter `%LOCALAPPDATA%\N
 | --- | --- |
 | `Mediathek 1.nyu`, `Mediathek 2.nyu` | Alben, Favoriten, Bearbeitungen und die Liste der Fotos, in zwei Ständen |
 | `Vorschau` | kleine Vorschaubilder, die lassen sich neu erzeugen |
+| `Immich` | nur mit verbundenem Immich: Liste, Vorschaubilder und zuletzt geöffnete Bilder vom Server, dazu Adresse und Schlüssel |
+
+Im Ordner `Immich` sind Vorschaubilder und geöffnete Bilder auf je 500 MB begrenzt, das Älteste fliegt zuerst hinaus. Adresse und Schlüssel verschlüsselt Windows so, dass nur dein Benutzerkonto auf diesem PC sie lesen kann.
 
 Sicherst du deine Fotos, sichere auch diesen Ordner. Sonst fehlen dir Alben, Favoriten und Bearbeitungen.

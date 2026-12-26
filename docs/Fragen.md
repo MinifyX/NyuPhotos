@@ -10,7 +10,21 @@ Nein, beides nicht.
 
 ## Schickt die App meine Fotos irgendwohin?
 
-Nein. Sie arbeitet nur mit Dateien auf deinem PC und enthält keine Netzwerkfunktionen.
+Nein. Ins Netz geht sie nur, wenn du Immich verbindest, und dann nur zu der Adresse, die du einträgst. Dort liest sie und lädt nichts hoch. Suchst du etwas, geht dein Suchtext an deinen Immich-Server.
+
+## Warum steht ein Bild doppelt da, obwohl es auch bei Immich liegt?
+
+Beide Dateien sind dann nicht Byte für Byte gleich. Das passiert, wenn ein Programm sie neu gespeichert oder verkleinert hat. Direkt nach dem Verbinden kann es auch daran liegen, dass die App deine Fotos noch vergleicht.
+
+Liegt das Bild bei Immich in einer externen Bibliothek, bleibt es immer doppelt. Immich nennt dort keine Prüfsumme des Inhalts. Nach dem Namen geht die App nicht, sonst würde sie verschiedene Bilder verwechseln.
+
+## Warum fehlt eine Person, die ich in Immich sehe?
+
+Personen ohne Namen, die nur auf wenigen Bildern sind, nennt Immich anderen Programmen nicht. Gib ihnen dort einen Namen. Ausgeblendete Personen zeigt die App auch nicht.
+
+## Kann die App Fotos zu Immich hochladen oder sichern?
+
+Nein, noch nicht.
 
 ## Verändert die App meine Originale?
 

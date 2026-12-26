@@ -26,6 +26,10 @@ Dieses Crate kennt weder Fenster noch Dateien. Es bekommt Eingaben, Zeit und Bil
 | `avif.rs` | liest den Aufbau von AVIF-Dateien und setzt das Bild zusammen |
 | `color.rs` | rechnet Farbprofile wie Display P3 nach sRGB um |
 | `write.rs` | schreibt JPEG |
+| `immich.rs` | Adresse, Schlüssel, alle erlaubten Anfragen an Immich und das Lesen der Antworten |
+| `remote.rs` | was bei Immich liegt: Verzeichnis, Abgleich und das Erkennen gleicher Bilder |
+| `connect.rs`, `people.rs` | die Fenster zum Verbinden und die Seite „Personen“ |
+| `json.rs`, `sha1.rs` | JSON lesen und Prüfsummen rechnen |
 | `time.rs`, `field.rs` | Kalender und Textfeld |
 
 `state.rs` führt nichts selbst aus. Soll etwas mit Dateien passieren, legt es einen Auftrag (`Job`) in eine Liste. `fotos` arbeitet sie ab und meldet das Ergebnis zurück.
@@ -37,6 +41,9 @@ Dieses Crate kennt weder Fenster noch Dateien. Es bekommt Eingaben, Zeit und Bil
 | `main.rs` | Start, Fenster, Nachrichten von Windows, Aufträge |
 | `work.rs` | alles, was dauern kann, in eigenen Threads: Durchsehen, Vorschaubilder, Import, Kopien |
 | `cell.rs` | der abgeschottete Prozess: entpackt Bilder und liest Maße und Aufnahmezeit |
+| `remote.rs` | Immich in eigenen Threads: verbinden, abgleichen, suchen, Bilder holen und behalten |
+| `net.rs` | die einzige Stelle mit Netz, über WinHTTP |
+| `secret.rs` | Adresse und Schlüssel, verschlüsselt mit DPAPI |
 | `probe.rs` | prüft die Abschottung von innen, nur im Prüfbau |
 | `build.rs` | erzeugt beim Bauen Symbol, Angaben zur Fassung und Manifest |
 
@@ -56,6 +63,8 @@ Jede Gruppe hat so viele Threads, wie der Prozessor Kerne hat, mindestens 2 und 
 Damit beim Rollen keine grauen Flächen aufblitzen, wartet das Zeichnen bis zu 50 Millisekunden auf Bilder, die schon im Vorrat liegen, beim Start bis zu 200. Auf neue wartet es nie. Kommen mehrere kurz nacheinander an, zeichnet das Fenster sie zusammen. Solange noch Maße gelesen werden, fehlen Fotos ohne bekannte Maße in der Zeitleiste, sonst würden die Reihen ständig umbrechen.
 
 JPEG entpackt der Prozess für Vorschaubilder gleich verkleinert (`jpeg::read_at_least` in NyuKit). Das braucht nur etwa ein Viertel der Zeit.
+
+Vorschaubilder von Immich holen höchstens vier weitere Threads. Sie nehmen denen für Fotos auf dem PC keinen Platz weg. Hängt der Server, warten nur sie.
 
 ### Bilder in einem eigenen Prozess
 
@@ -84,6 +93,40 @@ Alles liegt unter `%LOCALAPPDATA%\NyuOS\Fotos`.
 Sind beide Dateien unlesbar, benennt die App sie um und hängt `.kaputt` an. Ist das Format neuer als die App, startet sie nicht und lässt die Dateien in Ruhe. Änderst du den Aufbau, muss `VERSION` in [`store.rs`](https://github.com/MinifyX/NyuPhotos/blob/main/mediathek/src/store.rs) steigen.
 
 **`Vorschau`** enthält je Foto eine Datei mit der Endung `.bild`: einen kurzen Kopf und ein JPEG mit höchstens 512 Punkten je Seite. Ändert sich das Original, entsteht die Vorschau neu.
+
+**`Immich`** gibt es nur, solange ein Server verbunden ist:
+
+| Datei | Inhalt |
+| --- | --- |
+| `Zugang.nyu` | Adresse und Schlüssel, mit DPAPI verschlüsselt |
+| `Verzeichnis.nyu` | was der Server kennt, mit eigenem Kennzeichen, eigener Nummer des Formats und Prüfsumme |
+| `Vorschau`, `Bilder` | Vorschaubilder und geöffnete Bilder, je höchstens 500 MB |
+
+Dieses Verzeichnis steht getrennt vom eigenen. Geht dort etwas schief, trifft das nie Alben und Bearbeitungen, und die App holt es neu.
+
+## Immich
+
+Die App liest bei Immich nur. Alle Anfragen stehen in `Way` in [`immich.rs`](https://github.com/MinifyX/NyuPhotos/blob/main/mediathek/src/immich.rs): GET und die beiden Suchen, die Immich als POST anbietet. Der Test `only_reads` vergleicht sie mit einer festen Liste und prüft, dass nirgends sonst eine Anfrage entsteht.
+
+| Weg unter `/api` | Recht | Wofür |
+| --- | --- | --- |
+| `GET /server/ping`, `/server/version`, `/server/features` | keins | Ist das Immich, welche Fassung, gibt es die Suche nach Inhalt? |
+| `GET /api-keys/me` | keins | gilt der Schlüssel, welche Rechte fehlen? |
+| `GET /timeline/buckets` | `asset.read` | hat sich die Anzahl geändert? |
+| `POST /search/metadata`, `/search/smart` | `asset.read` | Bilder, Inhalt von Alben, Suche |
+| `GET /albums` | `album.read` | Alben |
+| `GET /people`, `/people/{id}/thumbnail` | `person.read` | Personen und Gesichter |
+| `GET /assets/{id}/thumbnail` | `asset.view` | Vorschaubilder |
+| `GET /assets/{id}/original` | `asset.download` | Originale |
+
+Regeln dabei:
+
+- Weiterleitungen nimmt die App nicht mit, sonst bekäme ein anderer Server den Schlüssel. Fehler im Zertifikat beenden die Anfrage.
+- Was der Server schickt, gilt als feindlich. Größe, Tiefe und Anzahl sind begrenzt, Namen werden gesäubert. Dateien im Zwischenspeicher heißen nie so, wie der Server es will. Bilder entpackt nur der abgeschottete Prozess.
+- Als gelöscht gilt ein Bild erst, wenn der Server seine ganze Zeitleiste genannt hat und es nicht dabei war.
+- Gleiche Bilder erkennt die App an der SHA-1 des Inhalts. Sie rechnet sie nur für Dateien, deren Größe zu einem Bild bei Immich passt.
+
+Wie andere freie Programme Immich anbinden, stand Pate: [ImmichFrame](https://github.com/immichFrame/ImmichFrame) nennt für den Schlüssel nur die nötigen Rechte und verlangt die in Immich bearbeitete Fassung eines Bildes (`edited=true`). [Immich Kiosk](https://github.com/damongolding/immich-kiosk) bricht Abfragen mit Zeitgrenzen ab. Code stammt aus keinem davon.
 
 ## Bearbeitung als Rezept
 

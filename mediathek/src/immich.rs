@@ -220,9 +220,10 @@ impl Way {
             Way::Pictures(..) => "/api/search/metadata".into(),
             Way::Look(_) => "/api/search/smart".into(),
             Way::Face(key) => format!("/api/people/{}/thumbnail", written(key)),
-            Way::Small(key) => format!("/api/assets/{}/thumbnail?size=thumbnail", written(key)),
-            Way::Large(key) => format!("/api/assets/{}/thumbnail?size=preview", written(key)),
-            Way::Original(key) => format!("/api/assets/{}/original", written(key)),
+            // Wer in Immich zuschneidet oder dreht, will auch hier das Ergebnis sehen.
+            Way::Small(key) => format!("/api/assets/{}/thumbnail?size=thumbnail&edited=true", written(key)),
+            Way::Large(key) => format!("/api/assets/{}/thumbnail?size=preview&edited=true", written(key)),
+            Way::Original(key) => format!("/api/assets/{}/original?edited=true", written(key)),
         }
     }
     pub fn body(&self) -> Option<String> {
@@ -492,6 +493,7 @@ mod tests {
             assert_eq!(format!("{verb} {}", path.split('?').next().unwrap()), allowed);
         }
         assert_eq!(ways.len(), allowed.len());
+        assert!(ways[10..].iter().all(|way| way.path().ends_with("edited=true")));
         // Und nirgends sonst entsteht eine Anfrage.
         let sources = [include_str!("../../fotos/src/main.rs"), include_str!("../../fotos/src/work.rs"), include_str!("../../fotos/src/cell.rs"), include_str!("../../fotos/src/net.rs"),
             include_str!("../../fotos/src/remote.rs")];
