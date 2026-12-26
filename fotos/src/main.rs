@@ -8,8 +8,12 @@
 extern crate alloc;
 
 mod cell;
+mod late;
+mod net;
 #[cfg(feature = "pruefbau")]
 mod probe;
+mod remote;
+mod secret;
 mod work;
 
 use alloc::{boxed::Box, collections::BTreeSet, format, string::String, vec::Vec};
@@ -17,7 +21,7 @@ use client::kernel32::*;
 use core::ptr::null;
 use grafik::{Point, Rect, Scale, Surface, TextCache};
 use gui::{high, low, wide, *};
-use mediathek::{state::{amount, Job, State, Thumb, LOOSE}, view, Library, Path, Where};
+use mediathek::{immich, remote::FAR, state::{amount, Job, State, Thumb}, view, Library, Path, Where};
 use ordner::names::{join, text, units};
 use papierkorb::ended;
 use work::{Heads, Large, Opening, Order, Scan, Small, Store};
@@ -91,6 +95,7 @@ struct App {
     again: bool,
     /// Meldet Windows, wenn die Maus das Fenster verlässt.
     tracking: bool,
+    immich: remote::Session,
 }
 unsafe fn app<'a>(window: u64) -> Option<&'a mut App> {
     (GetWindowLongPtrW(window, -21) as *mut App).as_mut()
@@ -196,6 +201,7 @@ impl App {
                     self.touch(window);
                     self.state.moved();
                 }
+                Job::Load(id, full) if self.state.remote.get(id).is_some() => self.ask_far(window, id, full),
                 Job::Load(id, full) => {
                     if let Some(photo) = self.state.photo(id) {
                         work::ask_large(window, photo, self.state.stage_side(), full);
@@ -208,6 +214,14 @@ impl App {
                         self.state.notice = "Die Kopie wird gespeichert".into();
                     }
                 }
+                Job::Connect(plain) => self.connect(window, plain),
+                Job::Disconnect => self.disconnect(window),
+                Job::Sync => {
+                    self.state.link = mediathek::state::Link::Busy;
+                    self.sync(window);
+                }
+                Job::Look(text) => self.look_later(window, text),
+                Job::Person(id) => self.person(window, id),
             }
         }
     }
@@ -299,6 +313,7 @@ impl App {
             self.touch(window);
         }
         self.failed.clear();
+        self.hash(window);
         self.state.busy = false;
         self.state.reading = self.state.library.photos.iter().any(|photo| !photo.known && photo.place == Where::Here && photo.home.is_some());
         self.state.moved();
@@ -313,10 +328,14 @@ impl App {
     unsafe fn arrived(&mut self, window: u64) -> bool {
         let (mut seen, mut changed) = (false, false);
         for small in work::collect() {
-            seen |= small.picture.is_some() && self.state.is_seen(small.id);
+            seen |= (small.picture.is_some() || small.broken) && self.state.is_seen(small.id);
             changed |= self.small(small);
         }
         self.state.tidy();
+        // Kam eines von Immich nicht, sagt der nächste Abgleich, woran es liegt.
+        if self.failed.last().is_some_and(|&id| id >= FAR) {
+            self.sync_again(window);
+        }
         if changed {
             self.touch(window);
             self.state.refresh();
@@ -327,7 +346,10 @@ impl App {
     unsafe fn settle(&mut self, window: u64, patience: u64) {
         self.arrived(window);
         let orders = self.state.wanted().into_iter().filter(|wish| !self.failed.contains(&wish.id))
-            .filter_map(|wish| Some(Order { photo: self.state.photo(wish.id)?.clone(), width: wish.width, height: wish.height, grey: wish.grey })).collect();
+            .filter_map(|wish| {
+                let key = self.state.remote.get(wish.id).map(|far| far.key);
+                Some(Order { photo: self.state.photo(wish.id)?.clone(), width: wish.width, height: wish.height, grey: wish.grey, key })
+            }).collect();
         work::plan(orders);
         let end = GetTickCount64() + patience;
         while work::is_looking() {
@@ -341,13 +363,16 @@ impl App {
     }
     /// Liefert, ob sich am Verzeichnis etwas geändert hat.
     fn small(&mut self, small: Small) -> bool {
-        let Some(photo) = self.state.library.get_mut(small.id).filter(|photo| photo.changed == small.changed) else { return false };
+        let is_far = small.id >= FAR;
+        let photo = if is_far { self.state.remote.get_mut(small.id).map(|far| &mut far.photo) } else { self.state.library.get_mut(small.id) };
+        let Some(photo) = photo.filter(|photo| photo.changed == small.changed) else { return false };
         let mut changed = false;
-        if let Some(real) = small.real.filter(|&real| real != (photo.width, photo.height)) {
+        // Was bei Immich liegt, hat die Maße, die Immich nennt.
+        if let Some(real) = small.real.filter(|&real| !is_far && real != (photo.width, photo.height)) {
             (photo.width, photo.height, changed) = (real.0, real.1, true);
         }
         if small.broken && !photo.broken {
-            (photo.broken, changed) = (true, true);
+            (photo.broken, changed) = (true, !is_far);
         }
         if let Some(picture) = small.picture {
             self.state.thumbs.insert(small.id, Thumb { picture, changed: small.changed, recipe: small.recipe });
@@ -390,8 +415,11 @@ impl App {
         let block = GetClipboardData(13);
         let text = if block != 0 { GlobalLock(block) } else { null() };
         if !text.is_null() {
-            let text = String::from_utf16_lossy(base::text::slice(text));
-            text.chars().take(200).for_each(|c| self.state.letter(c));
+            // Das kann ein Schlüssel sein. Gleich groß genug, damit beim Wachsen keine Kopie davon liegen bleibt.
+            let mut own = Vec::with_capacity(400);
+            own.extend(char::decode_utf16(base::text::slice(text).iter().copied()).map(|c| c.unwrap_or('?')).take(400));
+            self.state.letters(own.iter().copied());
+            immich::wipe(&mut own);
             GlobalUnlock(block);
         }
         CloseClipboard();
@@ -431,6 +459,9 @@ unsafe extern "system" fn proc(window: u64, message: u32, first: u64, second: i6
         6 => {
             if first & 0xffff != 0 && GetTickCount64() > app.looked + 5000 {
                 app.scan(window);
+            }
+            if first & 0xffff != 0 {
+                app.sync_again(window);
             }
             return DefWindowProcW(window, message, first, second);
         }
@@ -481,6 +512,7 @@ unsafe extern "system" fn proc(window: u64, message: u32, first: u64, second: i6
                 return 0;
             }
         }
+        0x113 if app.timer(window, first) => {}
         0x113 => app.save(window),
         // WM_MOUSEMOVE
         0x200 => {
@@ -543,7 +575,7 @@ unsafe extern "system" fn proc(window: u64, message: u32, first: u64, second: i6
         work::LARGE => {
             let large: Large = take(second);
             app.state.loaded(large.id, large.picture, large.real, large.full);
-            if large.id < LOOSE && large.real.0 > 0 {
+            if large.id < FAR && large.real.0 > 0 {
                 app.touch(window);
             }
         }
@@ -551,9 +583,14 @@ unsafe extern "system" fn proc(window: u64, message: u32, first: u64, second: i6
             app.state.notice = take(second);
             app.scan(window);
         }
+        remote::TOLD => {
+            let (turn, told) = take(second);
+            app.told(window, turn, told);
+        }
         _ => return DefWindowProcW(window, message, first, second),
     }
     app.run(window);
+    app.ask_faces(window);
     update(window);
     0
 }
@@ -634,8 +671,9 @@ unsafe fn open(wanted: &str) -> u32 {
     state.resize(client.width(), client.height(), scale);
     work::prepare(window, store.folder.clone());
     let app = Box::into_raw(Box::new(App { state, store, cache: TextCache::new(), real: (client.width(), client.height()), surface: Surface::default(), frame: Vec::new(), failed: BTreeSet::new(),
-        dirty: false, looked: GetTickCount64(), scanning: false, again: false, tracking: false }));
+        dirty: false, looked: GetTickCount64(), scanning: false, again: false, tracking: false, immich: remote::Session::default() }));
     SetWindowLongPtrW(window, -21, app as i64);
+    (*app).recall(window);
     (*app).scan(window);
     (*app).show_file(wanted);
     (*app).run(window);

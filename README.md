@@ -1,6 +1,6 @@
 # NyuPhotos
 
-Eine App von [NyuOS](https://nyuos.de/), auch einzeln für Windows 10 und 11. Kostenlos, ohne Konto bei uns und ohne Tracking. Öffnet JPEG, PNG, WebP, AVIF und TIFF.
+Eine App von [NyuOS](https://nyuos.de/), auch einzeln für Windows 10 und 11. Kostenlos, ohne Konto bei uns und ohne Tracking. Öffnet JPEG, PNG, WebP, AVIF und TIFF und zeigt auf Wunsch auch die Bilder von deinem [Immich](https://immich.app/)-Server.
 
 **[Zur Doku im Wiki](https://github.com/MinifyX/NyuPhotos/wiki):** installieren, benutzen, Fragen und der Aufbau des Codes. Geändert wird sie in [`docs`](docs/Home.md).
 

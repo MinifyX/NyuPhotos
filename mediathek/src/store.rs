@@ -19,44 +19,50 @@ pub enum Found {
 }
 
 /// CRC-32 wie bei ZIP und PNG
-fn sum(data: &[u8]) -> u32 {
+pub(crate) fn sum(data: &[u8]) -> u32 {
     let table: [u32; 256] = core::array::from_fn(|i| (0..8).fold(i as u32, |value, _| if value & 1 != 0 { value >> 1 ^ 0xedb8_8320 } else { value >> 1 }));
     !data.iter().fold(!0, |all, &byte| table[(all as u8 ^ byte) as usize] ^ all >> 8)
 }
-struct Writer(Vec<u8>);
+pub(crate) struct Writer(pub Vec<u8>);
 impl Writer {
-    fn long(&mut self, value: u32) {
+    pub fn long(&mut self, value: u32) {
         self.0.extend(value.to_le_bytes());
     }
-    fn full(&mut self, value: u64) {
+    pub fn full(&mut self, value: u64) {
         self.0.extend(value.to_le_bytes());
     }
-    fn path(&mut self, path: &[u16]) {
+    pub fn path(&mut self, path: &[u16]) {
         self.long(path.len() as u32);
         self.0.extend(path.iter().flat_map(|unit| unit.to_le_bytes()));
     }
 }
-struct Reader<'a>(&'a [u8]);
+pub(crate) struct Reader<'a>(pub &'a [u8]);
 impl Reader<'_> {
-    fn bytes<const N: usize>(&mut self) -> Option<[u8; N]> {
+    pub fn bytes<const N: usize>(&mut self) -> Option<[u8; N]> {
         let (first, rest) = self.0.split_first_chunk()?;
         self.0 = rest;
         Some(*first)
     }
-    fn long(&mut self) -> Option<u32> {
+    pub fn long(&mut self) -> Option<u32> {
         self.bytes().map(u32::from_le_bytes)
     }
-    fn full(&mut self) -> Option<u64> {
+    pub fn full(&mut self) -> Option<u64> {
         self.bytes().map(u64::from_le_bytes)
     }
-    fn path(&mut self) -> Option<Path> {
+    pub fn path(&mut self) -> Option<Path> {
         let size = 2 * self.long()? as usize;
         let (first, rest) = self.0.split_at_checked(size)?;
         self.0 = rest;
         Some(first.chunks_exact(2).map(|two| u16::from_le_bytes([two[0], two[1]])).collect())
     }
+    pub fn text(&mut self) -> Option<String> {
+        let size = self.long()? as usize;
+        let (first, rest) = self.0.split_at_checked(size)?;
+        self.0 = rest;
+        String::from_utf8(first.to_vec()).ok()
+    }
     /// So viele Einträge, wie dastehen. Platz gibt es erst, wenn sie wirklich kommen.
-    fn list<T>(&mut self, mut one: impl FnMut(&mut Self) -> Option<T>) -> Option<Vec<T>> {
+    pub fn list<T>(&mut self, mut one: impl FnMut(&mut Self) -> Option<T>) -> Option<Vec<T>> {
         (0..self.long()?).map(|_| one(self)).collect()
     }
 }

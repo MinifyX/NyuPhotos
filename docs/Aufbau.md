@@ -26,6 +26,10 @@ Dieses Crate kennt weder Fenster noch Dateien. Es bekommt Eingaben, Zeit und Bil
 | `avif.rs` | liest den Aufbau von AVIF-Dateien und setzt das Bild zusammen |
 | `color.rs` | rechnet Farbprofile wie Display P3 nach sRGB um |
 | `write.rs` | schreibt JPEG |
+| `immich.rs` | Adresse, Schlüssel, alle erlaubten Anfragen an Immich und das Lesen der Antworten |
+| `remote.rs` | was bei Immich liegt: Verzeichnis, Abgleich und das Erkennen gleicher Bilder |
+| `connect.rs`, `people.rs` | die Fenster zum Verbinden und die Seite „Personen“ |
+| `json.rs`, `sha1.rs` | JSON lesen und Prüfsummen rechnen |
 | `time.rs`, `field.rs` | Kalender und Textfeld |
 
 `state.rs` führt nichts selbst aus. Soll etwas mit Dateien passieren, legt es einen Auftrag (`Job`) in eine Liste. `fotos` arbeitet sie ab und meldet das Ergebnis zurück.
@@ -37,6 +41,10 @@ Dieses Crate kennt weder Fenster noch Dateien. Es bekommt Eingaben, Zeit und Bil
 | `main.rs` | Start, Fenster, Nachrichten von Windows, Aufträge |
 | `work.rs` | alles, was dauern kann, in eigenen Threads: Durchsehen, Vorschaubilder, Import, Kopien |
 | `cell.rs` | der abgeschottete Prozess: entpackt Bilder und liest Maße und Aufnahmezeit |
+| `remote.rs` | Immich in eigenen Threads: verbinden, abgleichen, suchen, Bilder holen und behalten |
+| `net.rs` | die einzige Stelle mit Netz, über WinHTTP |
+| `secret.rs` | Adresse und Schlüssel, verschlüsselt mit DPAPI |
+| `late.rs` | lädt WinHTTP und DPAPI erst, wenn jemand sie braucht |
 | `probe.rs` | prüft die Abschottung von innen, nur im Prüfbau |
 | `build.rs` | erzeugt beim Bauen Symbol, Angaben zur Fassung und Manifest |
 
@@ -57,6 +65,8 @@ Damit beim Rollen keine grauen Flächen aufblitzen, wartet das Zeichnen bis zu 5
 
 JPEG entpackt der Prozess für Vorschaubilder gleich verkleinert (`jpeg::read_at_least` in NyuKit). Das braucht nur etwa ein Viertel der Zeit.
 
+Vorschaubilder von Immich holen höchstens vier weitere Threads. Sie nehmen denen für Fotos auf dem PC keinen Platz weg. Hängt der Server, warten nur sie.
+
 ### Bilder in einem eigenen Prozess
 
 Bilder kommen von überall her und können kaputt oder böswillig sein. Deshalb wertet das Fenster fremde Bilddateien nie selbst aus, auch nicht ihre Maße und die Aufnahmezeit. Dafür startet die App sich noch einmal:
@@ -71,7 +81,7 @@ Beide sind gleich abgeschottet:
 - Sie laufen auf der niedrigen Stufe von Windows, ohne Sonderrechte und in einem AppContainer ohne Fähigkeiten. Der sperrt auch das Netz, denn dort zählt der Zugang allein nicht.
 - Sie entstehen gleich in einem Job. Er begrenzt Speicher und Zeit, verbietet weitere Prozesse und beendet sie zusammen mit der App.
 
-Mit einem solchen Zugang ließe sich nicht einmal eine Bibliothek von Windows laden. Deshalb startet der Prozess angehalten, und sein erster Thread trägt beim Laden einen etwas stärkeren Zugang. Den legt er ab, bevor er das erste Byte einer Datei liest, prüft das Ergebnis und meldet sich erst dann bereit. Klappt etwas davon nicht, gibt es kein Bild. Einen schwächeren Ersatzweg gibt es nicht. Was der Prozess danach braucht, muss also schon beim Start geladen sein.
+Mit einem solchen Zugang ließe sich nicht einmal eine Bibliothek von Windows laden. Deshalb startet der Prozess angehalten, und sein erster Thread trägt beim Laden einen etwas stärkeren Zugang. Den legt er ab, bevor er das erste Byte einer Datei liest, prüft das Ergebnis und meldet sich erst dann bereit. Klappt etwas davon nicht, gibt es kein Bild. Einen schwächeren Ersatzweg gibt es nicht. Was der Prozess danach braucht, muss also schon beim Start geladen sein. Umgekehrt darf das Programm nur Bibliotheken fest einbinden, die Windows für alle Prozesse bereithält, sonst startet dieser nicht und kein Bild entsteht. Alles andere lädt `late.rs`, ein Test achtet darauf.
 
 Stürzt er ab, hängt er oder antwortet er Unsinn, fehlt nur dieses eine Bild oder seine Angaben. Seine Antwort prüft die App, bevor sie sie benutzt. Im Fenster selbst werden nur die Vorschaubilder entpackt, die die App geschrieben hat.
 
@@ -84,6 +94,42 @@ Alles liegt unter `%LOCALAPPDATA%\NyuOS\Fotos`.
 Sind beide Dateien unlesbar, benennt die App sie um und hängt `.kaputt` an. Ist das Format neuer als die App, startet sie nicht und lässt die Dateien in Ruhe. Änderst du den Aufbau, muss `VERSION` in [`store.rs`](https://github.com/MinifyX/NyuPhotos/blob/main/mediathek/src/store.rs) steigen.
 
 **`Vorschau`** enthält je Foto eine Datei mit der Endung `.bild`: einen kurzen Kopf und ein JPEG mit höchstens 512 Punkten je Seite. Ändert sich das Original, entsteht die Vorschau neu.
+
+**`Immich`** gibt es nur, solange ein Server verbunden ist:
+
+| Datei | Inhalt |
+| --- | --- |
+| `Zugang.nyu` | Adresse und Schlüssel, mit DPAPI verschlüsselt |
+| `Verzeichnis.nyu` | was der Server kennt, mit eigenem Kennzeichen, eigener Nummer des Formats und Prüfsumme |
+| `Vorschau`, `Bilder` | Vorschaubilder und geöffnete Bilder, je höchstens 500 MB |
+
+Dieses Verzeichnis steht getrennt vom eigenen. Geht dort etwas schief, trifft das nie Alben und Bearbeitungen, und die App holt es neu.
+
+## Immich
+
+Die App liest bei Immich nur. Alle Anfragen stehen in `Way` in [`immich.rs`](https://github.com/MinifyX/NyuPhotos/blob/main/mediathek/src/immich.rs): GET und die beiden Suchen, die Immich als POST anbietet. Der Test `only_reads` vergleicht sie mit einer festen Liste und prüft, dass nirgends sonst eine Anfrage entsteht.
+
+| Weg unter `/api` | Recht | Wofür |
+| --- | --- | --- |
+| `GET /server/ping`, `/server/version`, `/server/features` | keins | Ist das Immich, welche Fassung, gibt es die Suche nach Inhalt? |
+| `GET /api-keys/me` | keins | gilt der Schlüssel, welche Rechte fehlen? |
+| `GET /timeline/buckets` | `asset.read` | hat sich die Anzahl geändert? |
+| `POST /search/metadata`, `/search/smart` | `asset.read` | Bilder, Inhalt von Alben, Suche |
+| `GET /albums` | `album.read` | Alben |
+| `GET /people`, `/people/{id}/thumbnail` | `person.read` | Personen und Gesichter |
+| `GET /assets/{id}/thumbnail` | `asset.view` | Vorschaubilder |
+| `GET /assets/{id}/original` | `asset.download` | Originale |
+
+Regeln dabei:
+
+- Weiterleitungen nimmt die App nicht mit, sonst bekäme ein anderer Server den Schlüssel. Fehler im Zertifikat beenden die Anfrage.
+- Verschlüsselt geht es über den Proxy, den Windows vorgibt. Unverschlüsselt immer geradewegs zum Server, sonst läse ein Proxy den Schlüssel mit.
+- Jede Anfrage hat Zeitgrenzen. Kommen nach einer halben Minute im Schnitt weniger als 16 KB in der Sekunde an, bricht die App ab. Beim Trennen enden laufende Anfragen sofort. Dafür läuft WinHTTP asynchron.
+- Was der Server schickt, gilt als feindlich. Größe, Tiefe und Anzahl sind begrenzt, Namen werden gesäubert. Dateien im Zwischenspeicher heißen nie so, wie der Server es will. Bilder entpackt nur der abgeschottete Prozess.
+- Als gelöscht gilt ein Bild erst, wenn der Server seine ganze Zeitleiste genannt hat und es nicht dabei war.
+- Gleiche Bilder erkennt die App an der SHA-1 des Inhalts. Sie rechnet sie nur für Dateien, deren Größe zu einem Bild bei Immich passt. Dateien, die nur in der Cloud liegen, lässt sie dabei aus, sonst lüde sie sie herunter.
+
+Wie andere freie Programme Immich anbinden, stand Pate: [ImmichFrame](https://github.com/immichFrame/ImmichFrame) nennt für den Schlüssel nur die nötigen Rechte und verlangt die in Immich bearbeitete Fassung eines Bildes (`edited=true`). [Immich Kiosk](https://github.com/damongolding/immich-kiosk) bricht Abfragen mit Zeitgrenzen ab. Code stammt aus keinem davon.
 
 ## Bearbeitung als Rezept
 

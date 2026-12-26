@@ -79,6 +79,17 @@ cargo run --locked -p mediathek --example ansicht -- BILDER ZIEL 150
 
 In `BILDER` legst du 2 bis 17 JPEG und nichts anderes. Der Ordner `ZIEL` muss schon da sein und füllt sich mit Bildern im einfachen Format PPM. Die Zahl ist die Vergrößerung in Prozent und darf fehlen.
 
+## Immich ohne Windows prüfen
+
+Zwei weitere Beispiele laufen unter Linux:
+
+```sh
+cargo run --locked -p mediathek --example abgleich -- http://localhost:2283 DATEI-MIT-SCHLÜSSEL
+cargo run --release --locked -p mediathek --example viele -- 50000 10000
+```
+
+`abgleich` liest einen Testserver ein und schreibt auf, was es findet. Es spricht nur unverschlüsselt, nimm es deshalb nur auf dem eigenen Rechner. `viele` misst die Oberfläche mit 50.000 erfundenen Bildern bei Immich und 10.000 auf dem PC.
+
 ## Setup prüfen
 
 Unter Windows prüft ein Skript für PowerShell den ganzen Weg:
