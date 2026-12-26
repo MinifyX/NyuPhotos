@@ -108,6 +108,22 @@ pub struct Thumb {
     pub changed: u64,
     pub recipe: Recipe,
 }
+/// Ein Vorschaubild, das fehlt oder nicht mehr passt, und wie viele Punkte des Bildschirms es füllt
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Wish {
+    pub id: u32,
+    pub width: i32,
+    pub height: i32,
+    /// An seiner Stelle ist gerade nur eine graue Fläche zu sehen.
+    pub grey: bool,
+}
+/// Um eine Fläche ganz zu füllen, muss die längere Seite eines Bilds mit diesen Maßen mindestens so lang sein.
+pub fn long_side(real: (u32, u32), width: i32, height: i32) -> u32 {
+    let long = u64::from(real.0.max(real.1));
+    let need = |side: i32, own: u32| (side.max(1) as u64 * long).div_ceil(own.max(1).into());
+    // Beim Verkleinern ist gerundet worden.
+    (need(width, real.0).max(need(height, real.1)) + 1).min(u32::MAX.into()) as u32
+}
 #[derive(Clone, Copy, PartialEq)]
 enum Drag {
     Thumb(i32),
@@ -147,6 +163,9 @@ pub struct State {
     pub thumbs: BTreeMap<u32, Thumb>,
     /// Es werden noch Ordner gelesen.
     pub busy: bool,
+    /// Es werden noch Maße und Aufnahmezeiten gelesen. Solange fehlen Fotos, von denen beides nicht bekannt ist: Sonst würden sie gleich
+    /// wieder an eine andere Stelle springen.
+    pub reading: bool,
     /// Ordner, die gerade nicht da sind, zum Beispiel auf einem abgezogenen Stick
     pub away: BTreeSet<usize>,
     /// Bilder in Formaten, die „Fotos“ noch nicht zeigen kann
@@ -172,7 +191,7 @@ impl State {
         library.settle();
         let mut state = State { library, loose: Vec::new(), now, size: (1080, 720), scale: Scale::ONE, place: Place::All, span: Span::Days, search: Field::default(), typing: false, name: Field::default(),
             chosen: BTreeSet::new(), cursor: None, list: Vec::new(), rows: Vec::new(), counts: Vec::new(), scroll: 0, viewer: None, ask: None, hot: None, focus: None, keys: false, hits: Vec::new(),
-            jobs: Vec::new(), thumbs: BTreeMap::new(), busy: true, away: BTreeSet::new(), others: 0, notice: String::new(), held: None, pressed: None };
+            jobs: Vec::new(), thumbs: BTreeMap::new(), busy: true, reading: false, away: BTreeSet::new(), others: 0, notice: String::new(), held: None, pressed: None };
         state.refresh();
         state
     }
@@ -190,7 +209,7 @@ impl State {
     fn belongs(&self, photo: &Photo, place: Place) -> bool {
         match place {
             Place::Deleted => matches!(photo.place, Where::Bin(..)),
-            _ if !self.is_here(photo) => false,
+            _ if !self.is_here(photo) || self.reading && !photo.known => false,
             Place::All => true,
             Place::Favorites => photo.favorite,
             Place::Album(id) => self.library.albums.iter().any(|album| album.id == id && album.photos.contains(&photo.id)),
@@ -824,20 +843,34 @@ impl State {
         self.loose = (LOOSE..).zip(around).map(|(id, seen)| Photo { id, path: seen.path, size: seen.size, changed: seen.changed, taken: seen.local, ..Photo::default() }).collect();
         self.open(LOOSE + at as u32);
     }
-    /// Diese Bilder sind zu sehen, ihr Vorschaubild fehlt aber oder passt nicht mehr: Nummer, Breite, Höhe
-    /// Vorschaubilder, die fehlen, und wie viele Punkte des Bildschirms sie füllen
-    pub fn wanted(&self) -> Vec<(u32, i32, i32)> {
-        let room = self.frame().grid.height();
+    /// Reihen mit Fotos, die zwischen diesen Höhen der Zeitleiste liegen, wenigstens zum Teil
+    fn between(&self, top: i32, bottom: i32) -> impl DoubleEndedIterator<Item = (&Row, &[line::Tile])> {
+        self.rows.iter().filter(move |row| row.top + row.height > top && row.top < bottom)
+            .filter_map(|row| if let Content::Tiles(tiles) = &row.content { Some((row, &tiles[..])) } else { None })
+    }
+    /// Vorschaubilder, die fehlen oder nicht mehr passen, das dringendste zuerst: was zu sehen ist, von oben nach unten, dann je eine Seite
+    /// darunter und darüber. So ist beim Rollen meist schon alles da.
+    pub fn wanted(&self) -> Vec<Wish> {
+        let (from, room) = (self.scroll, self.frame().grid.height());
         if self.viewer.is_some() {
             return Vec::new();
         }
-        self.rows.iter().filter(|row| row.top + row.height > self.scroll && row.top < self.scroll + room).filter_map(|row| match &row.content {
-            Content::Tiles(tiles) => Some(tiles.iter().map(|tile| (tile.id, self.scale.to(tile.width), self.scale.to(row.height)))),
-            Content::Title(..) => None,
-        }).flatten().filter(|&(id, width, height)| {
-            let Some(photo) = self.photo(id).filter(|photo| !photo.broken) else { return false };
-            self.thumbs.get(&id).is_none_or(|thumb| (thumb.picture.width, thumb.picture.height) != (width, height) || thumb.changed != photo.changed || thumb.recipe != photo.recipe)
+        let to = from + room;
+        let seen = self.between(from, to).map(|row| (row, true));
+        // Was am Rand halb zu sehen ist, kam schon dran.
+        let below = self.between(to, to + room).filter(|(row, _)| row.top >= to);
+        let above = self.between(from - room, from).filter(|(row, _)| row.top + row.height <= from).rev();
+        seen.chain(below.chain(above).map(|row| (row, false))).flat_map(|((row, tiles), seen)| tiles.iter().map(move |tile| (tile, row.height, seen))).filter_map(|(tile, height, seen)| {
+            let (width, height) = (self.scale.to(tile.width), self.scale.to(height));
+            let photo = self.photo(tile.id).filter(|photo| !photo.broken)?;
+            let old = self.thumbs.get(&tile.id);
+            let good = old.is_some_and(|thumb| (thumb.picture.width, thumb.picture.height) == (width, height) && thumb.changed == photo.changed && thumb.recipe == photo.recipe);
+            (!good).then_some(Wish { id: tile.id, width, height, grey: seen && old.is_none() })
         }).collect()
+    }
+    /// Ist dieses Foto gerade in der Zeitleiste zu sehen?
+    pub fn is_seen(&self, id: u32) -> bool {
+        self.viewer.is_none() && self.between(self.scroll, self.scroll + self.frame().grid.height()).any(|(_, tiles)| tiles.iter().any(|tile| tile.id == id))
     }
     /// Wirft Vorschaubilder weg, die gerade nicht zu sehen sind, sobald es viele werden.
     pub fn tidy(&mut self) {
@@ -845,8 +878,7 @@ impl State {
             return;
         }
         let room = self.frame().grid.height();
-        let near: BTreeSet<u32> = self.rows.iter().filter(|row| row.top + row.height > self.scroll - 2 * room && row.top < self.scroll + 3 * room)
-            .filter_map(|row| if let Content::Tiles(tiles) = &row.content { Some(tiles.iter().map(|tile| tile.id)) } else { None }).flatten().collect();
+        let near: BTreeSet<u32> = self.between(self.scroll - 2 * room, self.scroll + 3 * room).flat_map(|(_, tiles)| tiles).map(|tile| tile.id).collect();
         self.thumbs.retain(|id, _| near.contains(id));
     }
     /// Der Pfad für die fertige Fassung einer Bearbeitung: `Leuchtturm - bearbeitet.jpg`
@@ -1033,12 +1065,73 @@ mod tests {
         // Kommt oben etwas dazu, bleibt das Bild stehen.
         window.0.wheel(-600, 0, 0);
         window.draw();
-        let first = |state: &State| state.wanted()[0].0;
+        let first = |state: &State| state.wanted()[0].id;
         let id = first(&window.0);
         let new = Seen { path: units(r"C:\Bilder\neu.jpg"), size: 1, changed: 99, local: window.0.now };
         window.0.library.merge(&units(r"C:\Bilder"), vec![new], false);
         window.0.refresh();
         assert!(first(&window.0) == id);
+    }
+    #[test]
+    fn nearest_pictures_come_first() {
+        let mut window = Window::new();
+        window.0.act(Act::Span(Span::Days), false);
+        window.0.wheel(-1500, 0, 0);
+        let (from, room) = (window.0.scroll, window.0.frame().grid.height());
+        assert!(from > room, "Darüber muss eine ganze Seite Platz haben.");
+        let top = |state: &State, id| state.rows[state.row_of(id).unwrap()].top;
+        let wanted = window.0.wanted();
+        let seen: Vec<_> = wanted.iter().take_while(|wish| wish.grey).map(|wish| wish.id).collect();
+        let rest: Vec<_> = wanted[seen.len()..].iter().map(|wish| top(&window.0, wish.id)).collect();
+        assert!(!seen.is_empty() && seen.iter().all(|&id| window.0.is_seen(id)) && seen.windows(2).all(|two| top(&window.0, two[0]) <= top(&window.0, two[1])));
+        // Danach erst abwärts, dann aufwärts, höchstens eine Seite weit und nichts doppelt
+        let below = rest.iter().take_while(|&&top| top >= from + room).count();
+        assert!(below > 0 && below < rest.len() && rest[..below].is_sorted() && rest[below..].iter().rev().is_sorted());
+        assert!(rest[..below].iter().all(|&top| top < from + 2 * room) && rest[below..].iter().all(|&top| top < from && top > from - 2 * room));
+        assert!(wanted.iter().map(|wish| wish.id).collect::<BTreeSet<_>>().len() == wanted.len());
+        // Ein Bild in anderer Größe bleibt stehen, bis das passende da ist.
+        let wish = wanted[0];
+        let photo = window.0.photo(wish.id).unwrap().clone();
+        let mut put = |width| {
+            window.0.thumbs.insert(wish.id, Thumb { picture: Picture { width, height: wish.height, pixels: vec![0; (width * wish.height) as usize] }, changed: photo.changed, recipe: photo.recipe });
+            window.0.wanted().first().copied()
+        };
+        assert_eq!(put(wish.width + 1), Some(Wish { grey: false, ..wish }));
+        assert_ne!(put(wish.width).unwrap().id, wish.id);
+    }
+    /// Kommen Maße und Zeiten nach und nach, neueste zuerst, verrutscht nichts, was schon zu sehen ist.
+    #[test]
+    fn nothing_jumps_while_reading() {
+        let mut window = Window::new();
+        window.0.reading = true;
+        window.0.refresh();
+        assert!(window.0.list.is_empty());
+        let ids: Vec<u32> = window.0.library.photos.iter().rev().map(|photo| photo.id).collect();
+        let mut before: Vec<u32> = Vec::new();
+        for part in ids.chunks(10) {
+            for &id in part {
+                let changed = window.0.photo(id).unwrap().changed;
+                window.0.library.learn(id, changed, Some(head::Head { width: 3000 + 100 * id, height: 3000, taken: None }));
+            }
+            window.0.refresh();
+            assert!(window.0.list.starts_with(&before) && window.0.list.len() == before.len() + part.len());
+            before = window.0.list.clone();
+        }
+        // Was sich nicht lesen ließ, kommt am Ende trotzdem.
+        window.0.library.get_mut(ids[3]).unwrap().known = false;
+        window.0.reading = false;
+        window.0.refresh();
+        assert!(window.0.list.len() == 40);
+    }
+    #[test]
+    fn long_enough_to_fill() {
+        for real in [(4000, 3000), (3000, 4000), (4001, 2999), (6000, 900), (1, 5000), (0, 0)] {
+            for (width, height) in [(1, 1), (240, 160), (84, 84), (416, 160)] {
+                let long = long_side(real, width, height);
+                let (wide, high, most) = (u64::from(real.0), u64::from(real.1), u64::from(real.0.max(real.1)).max(1));
+                assert!(real.0 == 0 || wide * u64::from(long) / most >= width as u64 && high * u64::from(long) / most >= height as u64, "{real:?} {width} x {height}: {long}");
+            }
+        }
     }
     #[test]
     fn files_from_outside() {
@@ -1091,7 +1184,7 @@ mod tests {
             // Jedes Vorschaubild passt danach genau, sonst würde es immer wieder verlangt.
             let wanted = window.0.wanted();
             assert!(!wanted.is_empty());
-            for (id, width, height) in wanted {
+            for Wish { id, width, height, .. } in wanted {
                 let photo = window.0.photo(id).unwrap();
                 let thumb = Thumb { picture: Picture { width, height, pixels: vec![0; (width * height) as usize] }, changed: photo.changed, recipe: photo.recipe };
                 window.0.thumbs.insert(id, thumb);
