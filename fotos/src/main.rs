@@ -16,12 +16,12 @@ mod remote;
 mod secret;
 mod work;
 
-use alloc::{boxed::Box, collections::BTreeSet, format, string::String, vec::Vec};
+use alloc::{boxed::Box, collections::{BTreeMap, BTreeSet}, format, string::String, vec::Vec};
 use client::kernel32::*;
 use core::ptr::null;
 use grafik::{Point, Rect, Scale, Surface, TextCache};
 use gui::{high, low, wide, *};
-use mediathek::{immich, remote::FAR, state::{amount, Job, State, Thumb}, view, Library, Path, Where};
+use mediathek::{immich, remote::FAR, state::{amount, Job, State, Thumb}, view, Library, Look, Path, Seen, Where};
 use ordner::names::{join, text, units};
 use papierkorb::ended;
 use work::{Fetched, Heads, Large, Opening, Order, Scan, Small, Store};
@@ -93,6 +93,12 @@ struct App {
     scanning: bool,
     /// Danach noch einmal
     again: bool,
+    /// Freigaben, die gerade jede für sich durchgesehen werden. Antwortet ein NAS nicht, kommt so nicht mit jedem Mal ein Thread dazu.
+    far: BTreeSet<Path>,
+    /// Ob noch Aufnahmedaten kommen, von diesem PC und von Freigaben
+    reading: [bool; 2],
+    /// Je Ordner: Bilder in Formaten, die „Fotos“ noch nicht zeigt
+    others: BTreeMap<Path, usize>,
     /// Meldet Windows, wenn die Maus das Fenster verlässt.
     tracking: bool,
     immich: remote::Session,
@@ -156,13 +162,24 @@ impl App {
         }
     }
     unsafe fn scan(&mut self, window: u64) {
+        let (far, near): (Vec<_>, Vec<_>) = self.state.library.folders.iter().cloned().partition(|folder| work::is_far(folder));
+        for folder in far {
+            if self.far.insert(folder.clone()) {
+                work::scan_far(window, folder);
+            }
+        }
+        self.state.busy = true;
         if core::mem::replace(&mut self.scanning, true) {
             // Das laufende Durchsehen kann schon an dem vorbei sein, was sich gerade geändert hat.
             self.again = true;
             return;
         }
-        self.state.busy = true;
-        work::scan(window, &self.state.library);
+        work::scan(window, &self.state.library, near);
+    }
+    /// Sagt der Ansicht, ob noch etwas gelesen wird.
+    fn progress(&mut self) {
+        self.state.reading = self.reading.contains(&true);
+        self.state.busy = self.scanning || !self.far.is_empty() || self.state.reading;
     }
     /// Erledigt, was die Ansicht verlangt hat.
     unsafe fn run(&mut self, window: u64) {
@@ -208,9 +225,8 @@ impl App {
                     }
                 }
                 Job::SaveCopy(id) => {
-                    let target = self.state.copy_name(id, |path| work::exists(path));
-                    if let (Some(photo), Some(target)) = (self.state.photo(id), target) {
-                        work::save_copy(window, photo, target);
+                    if let Some(photo) = self.state.photo(id) {
+                        work::save_copy(window, photo);
                         self.state.notice = "Die Kopie wird gespeichert".into();
                     }
                 }
@@ -229,7 +245,8 @@ impl App {
         let (now, mut good, mut error) = (work::now(), 0, 0);
         for &id in ids {
             let Some(photo) = self.state.library.get(id) else { continue };
-            match papierkorb::throw(&photo.path) {
+            // Freigaben haben keinen Papierkorb. Das steht fest, ohne das NAS zu fragen.
+            match if work::is_far(&photo.path) { Err(papierkorb::ALREADY_THERE) } else { papierkorb::throw(&photo.path) } {
                 Ok(item) => {
                     self.state.library.throw(id, item.now, now);
                     good += 1;
@@ -250,7 +267,7 @@ impl App {
     unsafe fn restore(&mut self, window: u64, ids: &[u32]) {
         let mut good = 0;
         for &id in ids {
-            let Some(photo) = self.state.library.get_mut(id) else { continue };
+            let Some(photo) = self.state.library.get_mut(id).filter(|photo| !work::is_far(&photo.path) && !work::is_far(photo.file())) else { continue };
             let Some(item) = papierkorb::find(photo.file()) else { continue };
             let mut target = photo.path.clone();
             if work::exists(&target) {
@@ -275,7 +292,7 @@ impl App {
         ids.iter().filter(|&&id| {
             let Some(photo) = self.state.library.get(id).filter(|photo| matches!(photo.place, Where::Bin(..))) else { return false };
             // Fehlt das Laufwerk, läge die Datei danach weiter in dessen Papierkorb, ohne dass jemand davon wüsste.
-            let failed = !work::has_drive(photo.file())
+            let failed = work::is_far(photo.file()) || !work::has_drive(photo.file())
                 || work::exists(photo.file()) && papierkorb::find(photo.file()).is_none_or(|item| item.destroy().is_err());
             if !failed {
                 self.state.library.forget(id);
@@ -286,19 +303,27 @@ impl App {
         }).count()
     }
     unsafe fn scanned(&mut self, window: u64, scan: Scan) {
-        (self.scanning, self.looked, self.state.now) = (false, GetTickCount64(), work::now());
+        self.state.now = work::now();
+        if scan.far {
+            scan.folders.iter().for_each(|(look, _)| _ = self.far.remove(&look.folder));
+        } else {
+            (self.scanning, self.looked) = (false, GetTickCount64());
+        }
         let before = self.state.library.clone();
         self.state.library.left_bin(&scan.left);
-        self.state.away.clear();
-        self.state.others = scan.others;
         // Zwischendurch kann der Benutzer einen Ordner herausgenommen haben.
         let folders = &self.state.library.folders;
-        let looks: Vec<_> = scan.folders.into_iter().enumerate().filter(|(at, look)| folders.get(*at) == Some(&look.folder)).map(|(at, look)| {
-            if !look.here {
-                self.state.away.insert(at);
-            }
-            look
-        }).collect();
+        self.state.away.retain(|folder| folders.contains(folder));
+        let mut looks = Vec::new();
+        for (look, others) in scan.folders.into_iter().filter(|(look, _)| folders.contains(&look.folder)) {
+            _ = if look.here { self.state.away.remove(&look.folder) } else { self.state.away.insert(look.folder.clone()) };
+            self.others.insert(look.folder.clone(), others);
+            looks.push(look);
+        }
+        self.state.others = folders.iter().filter_map(|folder| self.others.get(folder)).sum();
+        // Was anderswo gerade fehlt, kann hier unter einem anderen Buchstaben wieder da sein.
+        let away: Vec<_> = self.state.away.iter().filter(|&folder| looks.iter().all(|look| look.folder != *folder)).cloned().collect();
+        looks.extend(away.into_iter().map(|folder| Look { folder, seen: Vec::new(), complete: false, here: false }));
         self.state.library.merge_all(looks);
         // Weder im Papierkorb noch an seiner Stelle: Jemand hat ihn geleert.
         for id in scan.left {
@@ -314,12 +339,13 @@ impl App {
         }
         self.failed.clear();
         self.hash(window);
-        self.state.busy = false;
-        self.state.reading = self.state.library.photos.iter().any(|photo| photo.is_unread());
+        // Was fehlt oder gerade noch durchgesehen wird, kommt danach dran. Es jetzt zu öffnen, hielte nur auf.
+        let ready: Vec<bool> = self.state.library.folders.iter().map(|folder| work::is_far(folder) == scan.far && !(scan.far && (self.state.away.contains(folder) || self.far.contains(folder)))).collect();
+        let photos: Vec<_> = self.state.library.photos.iter().filter(|photo| photo.place == Where::Here && photo.home.is_some_and(|at| ready[at])).cloned().collect();
+        self.reading[usize::from(scan.far)] = photos.iter().any(|photo| photo.is_unread());
+        self.progress();
         self.state.moved();
-        let photos: Vec<_> = self.state.library.photos.iter().filter(|photo| photo.place == Where::Here && photo.home.is_some()).cloned().collect();
-        self.state.busy = self.state.reading;
-        work::fill(window, photos);
+        work::fill(window, photos, scan.far);
         if core::mem::take(&mut self.again) {
             self.scan(window);
         }
@@ -348,7 +374,8 @@ impl App {
         let orders = self.state.wanted().into_iter().filter(|wish| !self.failed.contains(&wish.id))
             .filter_map(|wish| {
                 let key = self.state.remote.get(wish.id).map(|far| far.key);
-                Some(Order { photo: self.state.photo(wish.id)?.clone(), width: wish.width, height: wish.height, grey: wish.grey, key })
+                let photo = self.state.photo(wish.id)?.clone();
+                Some(Order { width: wish.width, height: wish.height, grey: wish.grey, far: key.is_none() && work::is_far(&photo.path), key, photo })
             }).collect();
         work::plan(orders);
         let end = GetTickCount64() + patience;
@@ -400,11 +427,11 @@ impl App {
         }
         EndPaint(window, &paint);
     }
-    unsafe fn show_file(&mut self, path: &str) {
+    unsafe fn show_file(&mut self, window: u64, path: &str) {
         let path = path.trim().trim_matches('"');
         if !path.is_empty() {
             let path = full(&units(path));
-            self.state.show_file(&path, work::around(&path));
+            if work::is_far(&path) { work::ask_around(window, path) } else { self.state.show_file(&path, work::around(&path)) }
         }
     }
     unsafe fn paste(&mut self, window: u64) {
@@ -487,7 +514,7 @@ unsafe extern "system" fn proc(window: u64, message: u32, first: u64, second: i6
                 return 0;
             }
             let bytes = core::slice::from_raw_parts(from, size);
-            app.show_file(&String::from_utf16_lossy(&bytes.chunks_exact(2).map(|two| u16::from_le_bytes([two[0], two[1]])).collect::<Vec<_>>()));
+            app.show_file(window, &String::from_utf16_lossy(&bytes.chunks_exact(2).map(|two| u16::from_le_bytes([two[0], two[1]])).collect::<Vec<_>>()));
         }
         // WM_KEYDOWN
         0x100 => {
@@ -559,12 +586,12 @@ unsafe extern "system" fn proc(window: u64, message: u32, first: u64, second: i6
         work::SCANNED => app.scanned(window, take(second)),
         work::HEADS => {
             // Was sich nicht lesen ließ, kommt beim nächsten Durchsehen wieder dran. Bis dahin ist nichts mehr zu tun.
-            let (heads, more) = take::<(Heads, bool)>(second);
+            let (heads, more, far) = take::<(Heads, bool, bool)>(second);
             for (id, changed, head) in heads {
                 app.state.library.learn(id, changed, head);
             }
-            app.state.busy = app.scanning || more;
-            app.state.reading = more;
+            app.reading[usize::from(far)] = more;
+            app.progress();
             app.touch(window);
             app.state.refresh();
         }
@@ -594,6 +621,10 @@ unsafe extern "system" fn proc(window: u64, message: u32, first: u64, second: i6
         work::DONE => {
             app.state.notice = take(second);
             app.scan(window);
+        }
+        work::AROUND => {
+            let (path, seen): (Path, Vec<Seen>) = take(second);
+            app.state.show_file(&path, seen);
         }
         remote::TOLD => {
             let (turn, told) = take(second);
@@ -684,11 +715,11 @@ unsafe fn open(wanted: &str, test: Option<[Path; 2]>) -> u32 {
     state.resize(client.width(), client.height(), scale);
     work::prepare(window, store.folder.clone());
     let app = Box::into_raw(Box::new(App { state, store, cache: TextCache::new(), real: (client.width(), client.height()), surface: Surface::default(), frame: Vec::new(), failed: BTreeSet::new(),
-        dirty: false, looked: GetTickCount64(), scanning: false, again: false, tracking: false, immich: remote::Session::default() }));
+        dirty: false, looked: GetTickCount64(), scanning: false, again: false, far: BTreeSet::new(), reading: [true, false], others: BTreeMap::new(), tracking: false, immich: remote::Session::default() }));
     SetWindowLongPtrW(window, -21, app as i64);
     (*app).recall(window);
     (*app).scan(window);
-    (*app).show_file(wanted);
+    (*app).show_file(window, wanted);
     (*app).run(window);
     (*app).settle(window, FIRST_PATIENCE);
     ShowWindow(window, 5);

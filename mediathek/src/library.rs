@@ -211,12 +211,31 @@ impl Library {
             let id = self.number();
             self.photos.push(Photo { id, path: seen.path, size: seen.size, changed: seen.changed, taken: seen.local, away: seen.away, ..Photo::default() });
         }
+        let mut heirs = Vec::new();
         for at in missing {
-            changed |= self.photos[at].place != Where::Missing;
-            self.photos[at].place = Where::Missing;
+            if self.photos[at].place != Where::Missing {
+                (self.photos[at].place, changed) = (Where::Missing, true);
+                heirs.extend(self.heir(at).map(|new| (self.photos[at].id, new)));
+            }
+        }
+        for (old, new) in heirs {
+            let Some((path, away)) = self.get(new).map(|photo| (photo.path.clone(), photo.away)) else { continue };
+            self.forget(new);
+            if let Some(photo) = self.get_mut(old) {
+                (photo.path, photo.place, photo.away) = (path, Where::Here, away);
+            }
         }
         self.settle();
         changed
+    }
+    /// Freigaben sieht „Fotos“ für sich durch. Was von dort auf den PC gewandert ist, steht deshalb oft schon als neues Foto da, bevor es
+    /// an der alten Stelle fehlt. Mit dem alten Eintrag gingen Alben, Herz und Bearbeitung verloren.
+    fn heir(&self, at: usize) -> Option<u32> {
+        let old = &self.photos[at];
+        let mut same = self.photos.iter().filter(|new| new.id > old.id && new.place == Where::Here && (new.size, new.changed) == (old.size, old.changed)
+            && ordner::names::same(name(&new.path), name(&old.path)));
+        let new = same.next().filter(|new| !new.favorite && new.recipe.is_plain() && !self.albums.iter().any(|album| album.photos.contains(&new.id)))?;
+        same.next().is_none().then_some(new.id)
     }
     /// Was der Anfang der Datei über sie sagt. `changed` ist der Stand, der gelesen wurde.
     pub fn learn(&mut self, id: u32, changed: u64, head: Option<Head>) {
@@ -254,6 +273,19 @@ impl Library {
     pub fn expired(&self, now: Moment) -> Vec<u32> {
         self.photos.iter().filter(|photo| matches!(photo.place, Where::Bin(_, when) if now - when > KEPT_DAYS * crate::time::DAY)).map(|photo| photo.id).collect()
     }
+}
+/// Liegt das auf einer Freigabe im Netz, etwa `\\nas\fotos`? Ein verbundenes Laufwerk mit Buchstaben ist daran nicht zu erkennen.
+pub fn is_share(path: &[u16]) -> bool {
+    path.starts_with(&[92, 92])
+}
+/// Wo das Laufwerk oder die Freigabe anfängt: `C:\` oder `\\nas\fotos\`
+pub fn root(path: &[u16]) -> Option<Path> {
+    if !is_share(path) {
+        return path.get(..3).filter(|root| root[1..] == [58, 92]).map(<[u16]>::to_vec);
+    }
+    let mut parts = path[2..].split(|&c| c == 92);
+    let (server, share) = (parts.next()?, parts.next()?);
+    (!server.is_empty() && !share.is_empty()).then(|| [&[92, 92], server, &[92], share, &[92]].concat())
 }
 /// Der Pfad ohne den Buchstaben des Laufwerks
 fn without_letter(path: &[char]) -> Option<&[char]> {
@@ -299,6 +331,42 @@ mod tests {
         // Zurück ist es wie vorher.
         library.merge(&units(r"C:\Bilder"), vec![seen(r"c:\bilder\A.jpg", 10, 1)], true);
         assert!(library.get(id).unwrap().favorite && library.get(id).unwrap().place == Where::Here && library.photos.len() == 3);
+    }
+    #[test]
+    fn shares_have_a_root() {
+        let of = |path: &str| root(&units(path)).map(|root| ordner::names::text(&root));
+        assert_eq!(of(r"C:\Bilder\a.jpg").as_deref(), Some(r"C:\"));
+        assert_eq!(of(r"\\nas\fotos").as_deref(), Some(r"\\nas\fotos\"));
+        assert_eq!(of(r"\\nas\fotos\2026\a.jpg").as_deref(), Some(r"\\nas\fotos\"));
+        assert!([r"\\nas", r"\\nas\", "Bilder", ""].iter().all(|path| of(path).is_none()));
+    }
+    #[test]
+    fn a_missing_share_deletes_nothing() {
+        let mut library = filled();
+        let share = units(r"\\nas\fotos");
+        assert!(library.add_folder(share.clone()) && !library.add_folder(units(r"\\NAS\Fotos\2026")));
+        library.merge(&share, vec![seen(r"\\nas\fotos\2026\d.jpg", 40, 4)], true);
+        let id = at(&library, r"\\nas\fotos\2026\d.jpg").id;
+        assert_eq!(library.get(id).unwrap().home, Some(1));
+        library.merge_all(vec![Look { folder: share.clone(), seen: vec![], complete: false, here: false }]);
+        // Der PC wird für sich durchgesehen. Auch das sagt nichts über die Freigabe.
+        library.merge(&units(r"C:\Bilder"), vec![], true);
+        assert!(library.get(id).unwrap().place == Where::Here && at(&library, r"C:\Bilder\a.jpg").place == Where::Missing);
+    }
+    #[test]
+    fn moving_from_a_share_keeps_everything() {
+        let mut library = filled();
+        let share = units(r"\\nas\fotos");
+        library.add_folder(share.clone());
+        library.merge(&share, vec![seen(r"\\nas\fotos\d.jpg", 40, 4)], true);
+        let id = at(&library, r"\\nas\fotos\d.jpg").id;
+        library.get_mut(id).unwrap().favorite = true;
+        // Erst ist es auf dem PC neu, danach fehlt es auf der Freigabe.
+        library.merge(&units(r"C:\Bilder"), vec![seen(r"C:\Bilder\d.jpg", 40, 4)], false);
+        assert_eq!(library.photos.len(), 5);
+        library.merge(&share, vec![], true);
+        let photo = at(&library, r"C:\Bilder\d.jpg");
+        assert!(photo.id == id && photo.favorite && photo.place == Where::Here && photo.home == Some(0) && library.photos.len() == 4);
     }
     #[test]
     fn moving_keeps_everything() {
