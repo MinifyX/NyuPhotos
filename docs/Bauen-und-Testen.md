@@ -67,6 +67,8 @@ Sein `fotos.exe` kennt vier weitere Aufrufe. Die Pfade dürfen keine Leerzeichen
 | `/pruefe-bilder ORDNER` | entpackt alle Dateien, klein und in voller Größe | `bilder.txt` daneben |
 | `/pruefe-app BILDER ABLAGE` | öffnet das gewöhnliche Fenster mit diesen Ordnern statt „Bilder“ und `%LOCALAPPDATA%`. Die eigene Mediathek bleibt unberührt. | das Fenster |
 
+Misslingt `/pruefe-zelle`, stehen in `zelle.txt` der Schritt, der Fehler von Windows und der Endcode des Prozesses. Bleibt er hängen, ist der letzte Versuch ohne Ergebnis die Stelle. Die Prüfung dauert etwa eine halbe Minute, weil der Versuch einer Verbindung vor dem Umschalten erst nach gut 20 Sekunden aufgibt.
+
 Für `/pruefe-zelle` legst du in den Ordner eine Datei `geheim.txt` und einen Unterordner `niedrig`. Mit `icacls niedrig /setintegritylevel (OI)(CI)L` darf ihn auch die niedrige Stufe beschreiben. Für `/pruefe-koepfe` stellt eine Datei, die mit `PRUEFE ABSTURZ`, `PRUEFE HAENGEN`, `PRUEFE ENDE` oder `PRUEFE LUEGE` beginnt, den Prozess auf die Probe. Fehlen dürfen danach nur ihre eigenen Angaben.
 
 ## Ansicht ohne Windows zeichnen

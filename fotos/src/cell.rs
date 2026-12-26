@@ -61,6 +61,26 @@ extern "system" {
     fn CreateProcessAsUserW(token: u64, name: *const u16, line: *mut u16, process: u64, thread: u64, inherit: i32, flags: u32, environment: u64,
         folder: *const u16, startup: *const u8, result: *mut Started) -> i32;
 }
+/// Hier kann der Start scheitern. Im Prüfbau merkt sich `probe`, welcher Schritt es zuerst war und was Windows dazu sagte. In der fertigen App
+/// bleibt davon nur die Bedingung selbst.
+#[cfg(not(feature = "pruefbau"))]
+macro_rules! step {
+    ($name:literal, $good:expr $(, $code:expr)?) => { $good };
+}
+#[cfg(feature = "pruefbau")]
+macro_rules! step {
+    ($name:literal, $good:expr) => { crate::probe::note($name, $good, None) };
+    ($name:literal, $good:expr, $code:expr) => { crate::probe::note($name, $good, Some($code)) };
+}
+/// Damit endet ein Prozess, der zu lange brauchte. Im Prüfbau ist das WAIT_TIMEOUT, sonst sähe es aus wie ein gewöhnlicher Fehler.
+const LATE: u32 = if cfg!(feature = "pruefbau") { 258 } else { 1 };
+
+#[cfg(feature = "pruefbau")]
+#[bridge::import]
+#[link(name = "kernel32", kind = "raw-dylib")]
+extern "system" {
+    fn GetExitCodeProcess(process: u64, code: *mut u32) -> i32;
+}
 /// Ein entpacktes Bild und die Maße, die es in der Datei hat
 pub struct Opened {
     pub picture: Picture,
@@ -99,30 +119,30 @@ unsafe fn ask(token: u64, class: u32) -> Option<Vec<u64>> {
     let mut size = 0;
     GetTokenInformation(token, class, null_mut(), 0, &mut size);
     let mut data = vec![0u64; (size as usize).div_ceil(8)];
-    (size > 0 && GetTokenInformation(token, class, data.as_mut_ptr().cast(), size, &mut size) != 0).then_some(data)
+    step!("GetTokenInformation", size > 0 && GetTokenInformation(token, class, data.as_mut_ptr().cast(), size, &mut size) != 0).then_some(data)
 }
 /// Ohne Sonderrechte, auf der niedrigen Stufe und mit diesen Einschränkungen
 unsafe fn weaker(own: u64, denied: &[[nt::Word; 2]], limits: &[[nt::Word; 2]]) -> Option<Owned> {
     const NO_PRIVILEGES: u32 = 1;
     let mut new = 0;
-    if CreateRestrictedToken(own, NO_PRIVILEGES, denied.len() as u32, denied.as_ptr(), 0, 0, limits.len() as u32, limits.as_ptr(), &mut new) == 0 {
+    if !step!("CreateRestrictedToken", CreateRestrictedToken(own, NO_PRIVILEGES, denied.len() as u32, denied.as_ptr(), 0, 0, limits.len() as u32, limits.as_ptr(), &mut new) != 0) {
         return None;
     }
     let new = Owned(new);
     // TOKEN_MANDATORY_LABEL
     let label = [LOW.as_ptr() as u64, 0x20];
-    (SetTokenInformation(new.0, TOKEN_LEVEL, label.as_ptr().cast(), 16) != 0).then_some(new)
+    step!("SetTokenInformation, niedrige Stufe", SetTokenInformation(new.0, TOKEN_LEVEL, label.as_ptr().cast(), 16) != 0).then_some(new)
 }
 /// Derselbe Zugang in einem AppContainer ohne jede Fähigkeit. Das Netz fragt bei Windows nicht nach Benutzer und Einschränkungen, nur danach.
 unsafe fn contained(token: Owned) -> Option<Owned> {
     let mut new = 0;
     let status = NtCreateLowBoxToken(&mut new, token.0, TOKEN_ACCESS, &nt::Attributes::unnamed(false), CONTAINER.as_ptr().cast(), 0, null(), 0, null());
-    (status == nt::Status::SUCCESS).then(|| Owned(new))
+    step!("NtCreateLowBoxToken", status == nt::Status::SUCCESS, status.0).then(|| Owned(new))
 }
 /// Der Zugang des Prozesses, der nichts darf, und der, mit dem sein erster Thread die Bibliotheken lädt
 unsafe fn tokens() -> Option<(Owned, Owned)> {
     let mut own = 0;
-    if OpenProcessToken(u64::MAX, TOKEN_ACCESS, &mut own) == 0 {
+    if !step!("OpenProcessToken", OpenProcessToken(u64::MAX, TOKEN_ACCESS, &mut own) != 0) {
         return None;
     }
     let own = Owned(own);
@@ -141,7 +161,7 @@ unsafe fn tokens() -> Option<(Owned, Owned)> {
     let first = weaker(own.0, &[], &list(LEVEL | DENY_ONLY, true)).and_then(|token| contained(token))?;
     let mut mask = 0;
     // TOKEN_IMPERSONATE und TOKEN_QUERY, SecurityImpersonation, TokenImpersonation
-    (DuplicateTokenEx(first.0, 0xc, 0, 2, 2, &mut mask) != 0).then(|| (main, Owned(mask)))
+    step!("DuplicateTokenEx", DuplicateTokenEx(first.0, 0xc, 0, 2, 2, &mut mask) != 0).then(|| (main, Owned(mask)))
 }
 /// Legt den Zugang vom Start ab und sieht nach, ob ab jetzt wirklich der gilt, der nichts darf.
 unsafe fn lock() -> bool {
@@ -149,11 +169,11 @@ unsafe fn lock() -> bool {
     const EFFECTIVE: u64 = -6i64 as u64;
     const PRIMARY: u32 = 1;
     let is = |sid: u64, wanted: [u32; 3]| sid != 0 && (sid as *const [u32; 3]).read_unaligned() == wanted;
-    RevertToSelf() != 0
-        && ask(EFFECTIVE, TOKEN_TYPE).is_some_and(|kind| kind[0] as u32 == PRIMARY)
-        && ask(EFFECTIVE, TOKEN_LIMITS).is_some_and(|limits| limits[0] as u32 == 1 && is(limits[1], NOBODY))
-        && ask(EFFECTIVE, TOKEN_IS_CONTAINED).is_some_and(|contained| contained[0] as u32 == 1)
-        && ask(EFFECTIVE, TOKEN_LEVEL).is_some_and(|level| is(level[0], LOW))
+    step!("RevertToSelf", RevertToSelf() != 0)
+        && step!("Umschalten: Zugang des Prozesses gilt", ask(EFFECTIVE, TOKEN_TYPE).is_some_and(|kind| kind[0] as u32 == PRIMARY))
+        && step!("Umschalten: nur „Niemand“ erlaubt", ask(EFFECTIVE, TOKEN_LIMITS).is_some_and(|limits| limits[0] as u32 == 1 && is(limits[1], NOBODY)))
+        && step!("Umschalten: im AppContainer", ask(EFFECTIVE, TOKEN_IS_CONTAINED).is_some_and(|contained| contained[0] as u32 == 1))
+        && step!("Umschalten: niedrige Stufe", ask(EFFECTIVE, TOKEN_LEVEL).is_some_and(|level| is(level[0], LOW)))
 }
 unsafe fn job(memory: u64) -> Option<Owned> {
     let job = CreateJobObjectW(0, null());
@@ -161,23 +181,23 @@ unsafe fn job(memory: u64) -> Option<Owned> {
     // Ein Prozess, begrenzter Speicher, kein Fenster beim Absturz, endet mit dem Job
     (limits[2], limits[5], limits[14]) = (0x8 | 0x100 | 0x400 | 0x2000, 1, memory);
     let screen = 0xffu32;
-    if job == 0 {
+    if !step!("CreateJobObjectW", job != 0) {
         return None;
     }
     let job = Owned(job);
-    (SetInformationJobObject(job.0, 9, limits.as_ptr().cast(), size_of_val(&limits) as u32) != 0
-        && SetInformationJobObject(job.0, 4, (&raw const screen).cast(), 4) != 0).then_some(job)
+    (step!("SetInformationJobObject, Grenzen", SetInformationJobObject(job.0, 9, limits.as_ptr().cast(), size_of_val(&limits) as u32) != 0)
+        && step!("SetInformationJobObject, Fenster", SetInformationJobObject(job.0, 4, (&raw const screen).cast(), 4) != 0)).then_some(job)
 }
 /// Beendet den Prozess, wenn er `patience` Millisekunden zu lange braucht. Damit enden auch Lesen und Schreiben hier. Das Ergebnis sagt,
 /// seit wann auf ihn gewartet wird, 0 = gerade nicht. Lässt sich die Grenze nicht setzen, darf niemand auf eine Antwort warten.
 unsafe fn limit(cell: &Cell, patience: u64) -> Option<Arc<AtomicU64>> {
     let copy = |handle: &Owned| {
         let mut new = 0;
-        (DuplicateHandle(u64::MAX, handle.0, u64::MAX, &mut new, 0, 0, 2) != 0).then(|| Owned(new))
+        step!("DuplicateHandle für die Zeitgrenze", DuplicateHandle(u64::MAX, handle.0, u64::MAX, &mut new, 0, 0, 2) != 0).then(|| Owned(new))
     };
     let (job, process, since) = (copy(&cell.job)?, copy(&cell.process)?, Arc::new(AtomicU64::new(GetTickCount64())));
     let seen = since.clone();
-    crate::work::try_spawn(move || {
+    let started = crate::work::try_spawn(move || {
         // Ganz herein damit: Sonst kommen nur die beiden Zahlen mit, und die Handles sind schon zu.
         let (job, process) = (job, process);
         // WAIT_TIMEOUT
@@ -188,9 +208,9 @@ unsafe fn limit(cell: &Cell, patience: u64) -> Option<Arc<AtomicU64>> {
             }
         }
         // Ist er schon zu Ende, trifft das niemanden mehr.
-        TerminateJobObject(job.0, 1);
-    }).ok()?;
-    Some(since)
+        TerminateJobObject(job.0, LATE);
+    });
+    step!("CreateThread für die Zeitgrenze", started.is_ok()).then_some(since)
 }
 /// Ein abgeschotteter Prozess. Er endet spätestens, wenn niemand mehr mit ihm spricht.
 struct Cell {
@@ -205,7 +225,7 @@ impl Drop for Cell {
 /// Eine Leitung: hier kommt heraus, was dort hineingeht.
 unsafe fn pipe() -> Option<(Owned, Owned)> {
     let (mut read, mut write) = (0, 0);
-    (CreatePipe(&mut read, &mut write, null(), 1 << 16) != 0).then(|| (Owned(read), Owned(write)))
+    step!("CreatePipe", CreatePipe(&mut read, &mut write, null(), 1 << 16) != 0).then(|| (Owned(read), Owned(write)))
 }
 /// Startet dieses Programm abgeschottet mit `order`. Von hier bekommt es nur diese beiden Handles. Ob die Abschottung gilt, sagt erst `is_ready`.
 unsafe fn start(order: &str, input: &Owned, output: &Owned, memory: u64) -> Option<Cell> {
@@ -217,10 +237,10 @@ unsafe fn start(order: &str, input: &Owned, output: &Owned, memory: u64) -> Opti
     let (handles, jobs) = ([input.0, output.0], [job.0]);
     let (mut list, mut size) = ([0 as nt::Word; 32], 256);
     // PROC_THREAD_ATTRIBUTE_HANDLE_LIST und PROC_THREAD_ATTRIBUTE_JOB_LIST: Er entsteht gleich im Job. Endet „Fotos“ genau jetzt, endet er mit.
-    if InitializeProcThreadAttributeList(list.as_mut_ptr(), 2, 0, &mut size) == 0
-        || UpdateProcThreadAttribute(list.as_mut_ptr(), 0, 0x2_0002, handles.as_ptr(), size_of_val(&handles) as u64, 0, 0) == 0
-        || UpdateProcThreadAttribute(list.as_mut_ptr(), 0, 0x2_000d, jobs.as_ptr(), size_of_val(&jobs) as u64, 0, 0) == 0
-        || !handles.iter().all(|&handle| SetHandleInformation(handle, 1, 1) != 0) {
+    if !step!("InitializeProcThreadAttributeList", InitializeProcThreadAttributeList(list.as_mut_ptr(), 2, 0, &mut size) != 0)
+        || !step!("UpdateProcThreadAttribute, Handles", UpdateProcThreadAttribute(list.as_mut_ptr(), 0, 0x2_0002, handles.as_ptr(), size_of_val(&handles) as u64, 0, 0) != 0)
+        || !step!("UpdateProcThreadAttribute, Job", UpdateProcThreadAttribute(list.as_mut_ptr(), 0, 0x2_000d, jobs.as_ptr(), size_of_val(&jobs) as u64, 0, 0) != 0)
+        || !step!("SetHandleInformation", handles.iter().all(|&handle| SetHandleInformation(handle, 1, 1) != 0)) {
         return None;
     }
     let mut line = gui::wide(&format!("Fotos {order}"));
@@ -228,11 +248,11 @@ unsafe fn start(order: &str, input: &Owned, output: &Owned, memory: u64) -> Opti
     let (mut info, mut result) = ([0u64; 14], Started::default());
     (info[0], info[7], info[10], info[11], info[13]) = (112, 0x100 << 32, input.0, output.0, list.as_ptr() as u64);
     // CREATE_SUSPENDED, BELOW_NORMAL_PRIORITY_CLASS, EXTENDED_STARTUPINFO_PRESENT, CREATE_NO_WINDOW: Er läuft erst, wenn die Grenzen gelten.
-    if CreateProcessAsUserW(main.0, program.as_ptr(), line.as_mut_ptr(), 0, 0, 1, 0x0808_4004, 0, folder.as_ptr(), info.as_ptr().cast(), &mut result) == 0 {
+    if !step!("CreateProcessAsUserW", CreateProcessAsUserW(main.0, program.as_ptr(), line.as_mut_ptr(), 0, 0, 1, 0x0808_4004, 0, folder.as_ptr(), info.as_ptr().cast(), &mut result) != 0) {
         return None;
     }
     let (cell, thread) = (Cell { job, process: Owned(result.process) }, Owned(result.thread));
-    (SetThreadToken(&thread.0, mask.0) != 0 && ResumeThread(thread.0) != u32::MAX).then_some(cell)
+    (step!("SetThreadToken", SetThreadToken(&thread.0, mask.0) != 0) && step!("ResumeThread", ResumeThread(thread.0) != u32::MAX)).then_some(cell)
 }
 /// Wartet, bis der andere Prozess sich abgeschottet hat. Endet er vorher, war es nichts.
 unsafe fn is_ready(read: &Owned) -> bool {
@@ -352,28 +372,63 @@ unsafe fn receive(read: u64, most: u32) -> Option<Opened> {
     }
     Some(Opened { picture: Picture { width: width as i32, height: height as i32, pixels }, real: (real_width, real_height) })
 }
-/// Für `probe`: startet `order` abgeschottet mit dieser Datei und liefert, was es schreibt.
+/// Für `probe`: startet `order` abgeschottet mit dieser Datei. Liefert, was der Prozess vor und nach dem Umschalten schreibt, oder an welchem
+/// Schritt es scheiterte, mit dem Fehler von Windows und dem Endcode.
 #[cfg(feature = "pruefbau")]
-pub unsafe fn listen(order: &str, path: &str) -> Option<alloc::string::String> {
-    let file = Owned(CreateFileW(gui::wide(path).as_ptr(), 0x8000_0000, 7, 0, 3, 0, 0));
-    let (read, write) = pipe()?;
-    let cell = start(order, &file, &write, MOST_MEMORY)?;
-    drop((file, write));
-    limit(&cell, PATIENCE)?;
-    if !is_ready(&read) {
-        return None;
-    }
+pub unsafe fn listen(order: &str, path: &str) -> alloc::string::String {
+    use alloc::string::String;
+    let begin = GetTickCount64();
+    let launch = || {
+        let file = CreateFileW(gui::wide(path).as_ptr(), 0x8000_0000, 7, 0, 3, 0, 0);
+        if !step!("Datei für den Prozess öffnen", file != NO_HANDLE) {
+            return None;
+        }
+        let (file, (read, write)) = (Owned(file), pipe()?);
+        let cell = start(order, &file, &write, MOST_MEMORY)?;
+        drop((file, write));
+        limit(&cell, PATIENCE)?;
+        Some((cell, read))
+    };
+    let Some((cell, read)) = launch() else { return format!("Start misslungen\n{}\n", crate::probe::noted()) };
     let (mut all, mut byte) = (Vec::new(), [0]);
     while read_all(read.0, &mut byte) {
         all.push(byte[0]);
     }
-    Some(alloc::string::String::from_utf8_lossy(&all).into_owned())
+    let mut code = 0;
+    // Die Leitung ist zu, also endet er gerade.
+    WaitForSingleObject(cell.process.0, 5000);
+    GetExitCodeProcess(cell.process.0, &mut code);
+    let text = |part: &[u8]| String::from_utf8_lossy(part).into_owned();
+    let mark = all.windows(READY.len()).position(|part| part == READY);
+    let (before, after) = mark.map_or((&all[..], None), |at| (&all[..at], Some(&all[at + READY.len()..])));
+    let mut report = text(before);
+    if let Some(after) = after {
+        report += &format!("\nNach dem Umschalten\n{}", text(after));
+    }
+    let why = match code {
+        0 if after.is_some() => return report,
+        LATE => format!("Zeitgrenze von {} s, von außen beendet", PATIENCE / 1000),
+        // STILL_ACTIVE
+        259 => "läuft noch".into(),
+        0xc000_0000.. => "Absturz oder beim Laden gescheitert, NTSTATUS".into(),
+        _ => "selbst beendet".into(),
+    };
+    let at = if after.is_some() { "nach dem Umschalten" } else if all.is_empty() { "vor der ersten eigenen Zeile, also beim Laden" } else { "vor dem Umschalten, beim letzten Schritt oben" };
+    report + &format!("\nPrüfung misslungen: {at}\nEndcode {code:#x} ({why}) nach {} ms\n", GetTickCount64() - begin)
 }
-/// Für `probe`: schottet diesen Prozess ab wie `run` und schreibt `before` und das Ergebnis von `work`.
+/// Für `probe`: Der abgeschottete Prozess schreibt das sofort, damit auch zu sehen ist, wo er stehen blieb.
 #[cfg(feature = "pruefbau")]
-pub unsafe fn enter(before: &str, work: impl FnOnce() -> alloc::string::String) -> Option<()> {
-    let to = GetStdHandle(-11i32 as u32);
-    (lock() && write_all(to, READY) && write_all(to, before.as_bytes()) && write_all(to, work().as_bytes())).then_some(())
+pub unsafe fn tell(text: &str) {
+    write_all(GetStdHandle(-11i32 as u32), text.as_bytes());
+}
+/// Für `probe`: schottet diesen Prozess ab wie `run` und macht dann `work`.
+#[cfg(feature = "pruefbau")]
+pub unsafe fn enter(work: impl FnOnce()) -> Option<()> {
+    if !lock() {
+        tell(&format!("Umschalten misslungen\n{}\n", crate::probe::noted()));
+        return None;
+    }
+    write_all(GetStdHandle(-11i32 as u32), READY).then(work)
 }
 /// Der andere Prozess, wenn diese Befehlszeile ihn meint. Liefert, womit er endet.
 pub unsafe fn run(line: &str) -> Option<u32> {

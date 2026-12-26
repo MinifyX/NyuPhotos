@@ -8,7 +8,7 @@
 //! - `/pruefe-app BILDER ABLAGE` öffnet das gewöhnliche Fenster, aber mit diesen Ordnern statt „Bilder“ und `%LOCALAPPDATA%`.
 use crate::{cell::{self, write_all}, work};
 use alloc::{format, string::String, vec::Vec};
-use client::{kernel32::*, last_error, set_last_error, Found, Startup, Started, NO_HANDLE};
+use client::{kernel32::*, last_error, set_last_error, Found, Mutex, Startup, Started, NO_HANDLE};
 use core::ptr::null;
 use gui::wide;
 use ordner::names::units;
@@ -41,6 +41,20 @@ const USER: u64 = 0xffff_ffff_8000_0001;
 const READ: u32 = 0x8000_0000;
 const WRITE: u32 = 0x4000_0000;
 
+/// Der erste Schritt, der misslang, und die Nummer des Fehlers
+static NOTED: Mutex<Option<(&'static str, u32)>> = Mutex::new(None);
+
+/// Siehe `step!` in `cell`. `code`, wenn der Fehler nicht in GetLastError steht
+pub fn note(name: &'static str, good: bool, code: Option<u32>) -> bool {
+    let error = code.unwrap_or_else(last_error);
+    if !good {
+        NOTED.lock().get_or_insert((name, error));
+    }
+    good
+}
+pub fn noted() -> String {
+    NOTED.lock().map_or("Schritt unbekannt".into(), |(name, error)| format!("Schritt: {name}\nFehler von Windows: {error} ({error:#x})"))
+}
 /// Dateien, die mit diesen Worten beginnen, stellen im Prüfbau an, was ein kaputtes oder böses Bild anrichten könnte.
 pub unsafe fn misbehave(data: &[u8], to: u64) {
     match data {
@@ -100,29 +114,36 @@ unsafe fn open_process(access: u32, id: u32) -> Result<(), u32> {
     CloseHandle(process);
     Ok(())
 }
-/// Alle Versuche. `port` und `other` gehören dem Prozess, der die Prüfung gestartet hat.
-unsafe fn attempts(folder: &str, port: u16, other: u32) -> String {
-    let mut text = String::new();
-    let mut say = |name: &str, result: Result<(), u32>| {
-        text += &match result {
-            Ok(()) => format!("{name}: GING\n"),
-            Err(error) => format!("{name}: verboten ({error})\n"),
-        };
-    };
-    say("Datei lesen", open_file(&format!(r"{folder}\geheim.txt"), READ, 3));
-    say("Bibliothek von Windows lesen", open_file(r"C:\Windows\System32\kernel32.dll", READ, 3));
-    say("Datei schreiben", open_file(&format!(r"{folder}\neu.txt"), WRITE, 2));
-    say("Datei schreiben, wo es die niedrige Stufe darf", open_file(&format!(r"{folder}\niedrig\neu.txt"), WRITE, 2));
-    say("Registrierung lesen", open_key());
-    say("Verbindung zu 127.0.0.1", call(port));
-    say("Prozess starten", launch("/pruefe-nichts").map(|started| {
+/// Alle Versuche. `port` und `other` gehören dem Prozess, der die Prüfung gestartet hat. Der Name kommt vor dem Versuch, das Ergebnis danach: Bleibt
+/// einer hängen, steht er als letzter da.
+unsafe fn attempts(folder: &str, port: u16, other: u32, tell: &mut dyn FnMut(&str)) {
+    macro_rules! say {
+        ($name:literal, $try:expr) => {{
+            tell(concat!($name, ": "));
+            let begin = GetTickCount64();
+            let result: Result<(), u32> = $try;
+            let time = GetTickCount64() - begin;
+            // Alles bis zu einer Sekunde ist gewöhnlich.
+            let time = if time > 1000 { format!(", nach {time} ms") } else { String::new() };
+            tell(&match result {
+                Ok(()) => format!("GING{time}\n"),
+                Err(error) => format!("verboten ({error}){time}\n"),
+            });
+        }};
+    }
+    say!("Datei lesen", open_file(&format!(r"{folder}\geheim.txt"), READ, 3));
+    say!("Bibliothek von Windows lesen", open_file(r"C:\Windows\System32\kernel32.dll", READ, 3));
+    say!("Datei schreiben", open_file(&format!(r"{folder}\neu.txt"), WRITE, 2));
+    say!("Datei schreiben, wo es die niedrige Stufe darf", open_file(&format!(r"{folder}\niedrig\neu.txt"), WRITE, 2));
+    say!("Registrierung lesen", open_key());
+    say!("Verbindung zu 127.0.0.1", call(port));
+    say!("Prozess starten", launch("/pruefe-nichts").map(|started| {
         CloseHandle(u64::from(started.process));
         CloseHandle(u64::from(started.thread));
     }));
     // PROCESS_QUERY_LIMITED_INFORMATION geht sonst auch von unten nach oben.
-    say("Fremden Prozess ansehen", open_process(0x1000, other));
-    say("Fremden Prozess lesen", open_process(0x10, other));
-    text
+    say!("Fremden Prozess ansehen", open_process(0x1000, other));
+    say!("Fremden Prozess lesen", open_process(0x10, other));
 }
 unsafe fn save(path: &str, text: &str) -> bool {
     let file = CreateFileW(wide(path).as_ptr(), WRITE, 0, 0, 2, 0x80, 0);
@@ -145,8 +166,10 @@ unsafe fn check_cell(folder: &str) -> Option<()> {
     }
     let port = u16::from_be_bytes([own[2], own[3]]);
     let other = launch("/pruefe-schlaf").ok()?;
-    let mut text = format!("Ohne Abschottung\n{}\nAbgeschottet\n", attempts(folder, port, other.process_id));
-    text += &cell::listen(&format!("/pruefe-innen {port} {} {folder}", other.process_id), &format!(r"{folder}\geheim.txt")).unwrap_or("Start misslungen\n".into());
+    let mut text = String::from("Ohne Abschottung\n");
+    attempts(folder, port, other.process_id, &mut |part| text += part);
+    text += "\nAbgeschottet\n";
+    text += &cell::listen(&format!("/pruefe-innen {port} {} {folder}", other.process_id), &format!(r"{folder}\geheim.txt"));
     TerminateProcess(u64::from(other.process), 0);
     save(&format!(r"{folder}\zelle.txt"), &text).then_some(())
 }
@@ -155,10 +178,13 @@ unsafe fn inside(rest: &str) -> Option<()> {
     let mut parts = rest.splitn(3, ' ');
     let (port, other, folder) = (parts.next()?.parse().ok()?, parts.next()?.parse().ok()?, parts.next()?);
     let mut data = [0u64; 64];
-    WSAStartup(0x202, data.as_mut_ptr().cast());
-    let before = attempts(folder, port, other);
+    let mut tell = |text: &str| cell::tell(text);
+    tell("Beim Laden, vor dem Umschalten\nWSAStartup: ");
+    let error = WSAStartup(0x202, data.as_mut_ptr().cast());
+    tell(&if error == 0 { "GING\n".into() } else { format!("Fehler {error}\n") });
+    attempts(folder, port, other, &mut tell);
     set_last_error(0);
-    cell::enter(&format!("Beim Laden, vor dem Umschalten\n{before}\nNach dem Umschalten\n"), || attempts(folder, port, other))
+    cell::enter(|| attempts(folder, port, other, &mut tell))
 }
 unsafe fn files(folder: &str) -> Vec<String> {
     let (mut found, mut all) = (Found::EMPTY, Vec::new());
