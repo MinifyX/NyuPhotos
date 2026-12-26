@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Was das Fenster gerade zeigt und was Maus und Tastatur daran ändern. Was nur das Betriebssystem kann, steht danach als Auftrag in `jobs`.
-use crate::{field::{Field, Key}, head, library::*, line::{self, Content, Row, Span}, paint::Hit, recipe::*, time, Moment, Path, Recipe};
+use crate::{field::{Field, Key}, head, immich::{self, Address, Fail, Secret}, library::*, line::{self, Content, Row, Span}, paint::Hit, people, recipe::*, remote::*, time, Moment, Path, Recipe};
 use alloc::{collections::{BTreeMap, BTreeSet}, format, string::String, vec::Vec};
 use grafik::{png::Picture, Rect, Scale};
 
@@ -16,6 +16,11 @@ pub enum Place {
     Deleted,
     Album(u32),
     Folder(usize),
+    /// Alles, was in der Zeitleiste von Immich steht
+    Immich,
+    People,
+    /// Ein Album oder eine Person von Immich
+    Group(u32),
 }
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Act {
@@ -24,8 +29,14 @@ pub enum Act {
     Search,
     Clear,
     Import,
+    /// „Quelle verbinden“ und was dort zur Wahl steht
+    Source,
     AddFolder,
+    AddImmich,
     DropFolder(usize),
+    DropImmich,
+    /// Immich noch einmal versuchen oder neu anmelden
+    Retry,
     NewAlbum,
     RenameAlbum,
     DropAlbum,
@@ -58,6 +69,8 @@ pub enum Act {
     // In einem Dialog
     Card,
     Name,
+    Address,
+    Secret,
     Album(u32),
     No,
     Yes,
@@ -76,6 +89,14 @@ pub enum Job {
     Load(u32, bool),
     /// Die bearbeitete Fassung als neue Datei daneben
     SaveCopy(u32),
+    /// Mit Immich verbinden, so wie es im Dialog steht. `true` = auch unverschlüsselt
+    Connect(bool),
+    Disconnect,
+    Sync,
+    /// Bei Immich nach dem suchen, was auf den Bildern ist
+    Look(String),
+    /// Alle Bilder dieser Person holen
+    Person(u32),
 }
 #[derive(Clone, PartialEq, Debug)]
 pub enum Ask {
@@ -87,6 +108,18 @@ pub enum Ask {
     RenameAlbum(u32),
     DropAlbum(u32),
     DropFolder(usize),
+    Source,
+    Immich,
+    DropImmich,
+}
+/// Wie es um die Verbindung zu Immich steht
+#[derive(Clone, PartialEq, Debug)]
+pub enum Link {
+    None,
+    Busy,
+    /// Um diese Zeit war alles abgeglichen.
+    Good(Moment),
+    Bad(Fail),
 }
 pub struct Viewer {
     pub id: u32,
@@ -171,6 +204,20 @@ pub struct State {
     /// Bilder in Formaten, die „Fotos“ noch nicht zeigen kann
     pub others: usize,
     pub notice: String,
+    pub remote: Remote,
+    pub link: Link,
+    /// So heißt der Server an der Quelle.
+    pub server: String,
+    /// Der Server kann nach dem suchen, was auf den Bildern ist.
+    pub can_look: bool,
+    /// Was er zur Suche fand, die gerade dasteht
+    pub found: BTreeSet<u32>,
+    pub faces: BTreeMap<u32, Picture>,
+    // Im Dialog für Immich
+    pub address: Field,
+    pub secret: Field,
+    pub wrong: Option<Fail>,
+    pub connecting: bool,
     held: Option<Drag>,
     pressed: Option<Act>,
 }
@@ -191,16 +238,33 @@ impl State {
         library.settle();
         let mut state = State { library, loose: Vec::new(), now, size: (1080, 720), scale: Scale::ONE, place: Place::All, span: Span::Days, search: Field::default(), typing: false, name: Field::default(),
             chosen: BTreeSet::new(), cursor: None, list: Vec::new(), rows: Vec::new(), counts: Vec::new(), scroll: 0, viewer: None, ask: None, hot: None, focus: None, keys: false, hits: Vec::new(),
-            jobs: Vec::new(), thumbs: BTreeMap::new(), busy: true, reading: false, away: BTreeSet::new(), others: 0, notice: String::new(), held: None, pressed: None };
+            jobs: Vec::new(), thumbs: BTreeMap::new(), busy: true, reading: false, away: BTreeSet::new(), others: 0, notice: String::new(), remote: Remote::default(), link: Link::None, server: String::new(),
+            can_look: false, found: BTreeSet::new(), faces: BTreeMap::new(), address: Field::default(), secret: Field::default(), wrong: None, connecting: false, held: None, pressed: None };
         state.refresh();
         state
     }
     pub fn frame(&self) -> Frame {
         let (width, height) = self.size;
-        Frame { side: Rect::new(0, 0, 214, height), head: Rect::new(214, 0, width, 56), grid: Rect::new(214, 57, width, height - 34), foot: Rect::new(214, height - 34, width, height) }
+        let top = 57 + if self.trouble().is_some() { 72 } else { 0 };
+        Frame { side: Rect::new(0, 0, 214, height), head: Rect::new(214, 0, width, 56), grid: Rect::new(214, top, width, height - 34), foot: Rect::new(214, height - 34, width, height) }
+    }
+    /// Steht hier etwas von diesem PC und nicht nur, was Immich kennt?
+    pub fn is_own(&self) -> bool {
+        !matches!(self.place, Place::Immich | Place::People | Place::Group(_))
+    }
+    /// Was mit Immich nicht stimmt, wenn gerade etwas von dort zu sehen ist
+    pub fn trouble(&self) -> Option<&Fail> {
+        match (&self.link, self.place) {
+            (Link::Bad(fail), Place::Immich | Place::People | Place::Group(_)) => Some(fail),
+            _ => None,
+        }
     }
     pub fn photo(&self, id: u32) -> Option<&Photo> {
-        if id >= LOOSE { self.loose.get((id - LOOSE) as usize) } else { self.library.get(id) }
+        match id {
+            LOOSE.. => self.loose.get((id - LOOSE) as usize),
+            FAR.. => self.remote.get(id).map(|far| &far.photo),
+            _ => self.library.get(id),
+        }
     }
     /// Gehört es gerade dazu? Fehlende Dateien sind nicht zu sehen, ihr Eintrag bleibt aber.
     fn is_here(&self, photo: &Photo) -> bool {
@@ -211,20 +275,55 @@ impl State {
             Place::Deleted => matches!(photo.place, Where::Bin(..)),
             _ if !self.is_here(photo) || self.reading && !photo.known => false,
             Place::All => true,
-            Place::Favorites => photo.favorite,
+            Place::Favorites => self.is_liked(photo),
             Place::Album(id) => self.library.albums.iter().any(|album| album.id == id && album.photos.contains(&photo.id)),
             Place::Folder(at) => photo.home == Some(at),
+            Place::Immich | Place::People | Place::Group(_) => false,
+        }
+    }
+    /// Ein Herz hat es auch, wenn dasselbe Bild bei Immich eins hat.
+    pub fn is_liked(&self, photo: &Photo) -> bool {
+        photo.favorite || self.remote.mate(photo.id).is_some_and(|far| far.photo.favorite)
+    }
+    /// Was an diesem Ort steht. Dasselbe Bild steht nur einmal da, und zwar das von diesem PC.
+    fn there(&self, place: Place) -> Vec<&Photo> {
+        let twin = |far: &Far| far.twins.iter().find_map(|&id| self.library.get(id).filter(|photo| self.belongs(photo, Place::All)));
+        let group = if let Place::Group(id) = place { self.remote.group(id) } else { None };
+        match place {
+            Place::People => Vec::new(),
+            Place::Immich | Place::Group(_) => {
+                let mut seen = BTreeSet::new();
+                let far = self.remote.photos.iter().filter(|far| if place == Place::Immich { far.shown } else { group.is_some_and(|group| group.members.contains(&far.photo.id)) });
+                far.map(|far| twin(far).unwrap_or(&far.photo)).filter(|photo| seen.insert(photo.id)).collect()
+            }
+            _ => {
+                let far = self.remote.photos.iter().filter(|far| far.shown && (place == Place::All || place == Place::Favorites && far.photo.favorite) && twin(far).is_none());
+                self.library.photos.iter().filter(|photo| self.belongs(photo, place)).chain(far.map(|far| &far.photo)).collect()
+            }
         }
     }
     /// So viele Fotos stehen dort, Stand vom letzten `refresh`.
     pub fn count(&self, place: Place) -> usize {
         self.counts.iter().find(|count| count.0 == place).map_or(0, |count| count.1)
     }
-    /// Jedes Wort der Suche muss passen: auf Name, Ordner, Album oder Datum.
-    fn matches(&self, photo: &Photo, words: &[String]) -> bool {
+    /// Die Wörter der Suche, jedes mit den Fotos in Alben und von Personen, die so heißen
+    fn words(&self) -> Vec<(String, BTreeSet<u32>)> {
+        self.search.text().to_lowercase().split_whitespace().map(|word| {
+            let albums = self.library.albums.iter().map(|album| (&album.name, &album.photos)).chain(self.remote.groups.iter().map(|group| (&group.name, &group.members)));
+            (word.into(), albums.filter(|album| album.0.to_lowercase().contains(word)).flat_map(|album| album.1).copied().collect())
+        }).collect()
+    }
+    /// Jedes Wort der Suche muss passen: auf Name, Ordner, Album, Person, Ort oder Datum. Oder Immich hat es auf dem Bild gefunden.
+    fn matches(&self, photo: &Photo, words: &[(String, BTreeSet<u32>)]) -> bool {
+        if words.is_empty() {
+            return true;
+        }
+        let far = self.far(photo.id);
+        let has = |ids: &BTreeSet<u32>| ids.contains(&photo.id) || far.is_some_and(|far| ids.contains(&far.photo.id));
+        let spot = far.map_or(String::new(), |far| far.spot.to_lowercase());
         let path = ordner::names::text(&photo.path).to_lowercase();
-        words.iter().all(|word| path.contains(word.as_str()) || time::has_word(photo.taken, word) || photo.favorite && "favoriten".starts_with(word.as_str()) && word.len() > 3
-            || self.library.albums.iter().any(|album| album.photos.contains(&photo.id) && album.name.to_lowercase().contains(word.as_str())))
+        has(&self.found) || words.iter().all(|(word, ids)| path.contains(word.as_str()) || spot.contains(word.as_str()) || time::has_word(photo.taken, word)
+            || self.is_liked(photo) && "favoriten".starts_with(word.as_str()) && word.len() > 3 || has(ids))
     }
     /// Stellt die Liste neu zusammen. Was im Bild steht, bleibt dabei an seiner Stelle, auch wenn darüber Fotos dazukommen.
     pub fn refresh(&mut self) {
@@ -232,11 +331,12 @@ impl State {
             Content::Tiles(tiles) => tiles.first().map(|tile| (tile.id, row.top - self.scroll)),
             _ => None,
         }).filter(|_| self.scroll > 0);
-        let places = [Place::All, Place::Favorites, Place::Deleted].into_iter().chain(self.library.albums.iter().map(|album| Place::Album(album.id))).chain((0..self.library.folders.len()).map(Place::Folder));
-        self.counts = places.map(|place| (place, self.library.photos.iter().filter(|photo| self.belongs(photo, place)).count())).collect();
-        let words: Vec<String> = self.search.text().to_lowercase().split_whitespace().map(Into::into).collect();
+        let places = [Place::All, Place::Favorites, Place::Deleted, Place::Immich].into_iter().chain(self.library.albums.iter().map(|album| Place::Album(album.id))).chain((0..self.library.folders.len()).map(Place::Folder));
+        self.counts = places.map(|place| (place, self.there(place).len())).chain(self.remote.groups.iter().map(|group| (Place::Group(group.id), group.members.len()))).collect();
+        let words = self.words();
         let when = |photo: &Photo| match photo.place { Where::Bin(_, when) if self.place == Place::Deleted => when, _ => photo.taken };
-        let mut found: Vec<&Photo> = self.library.photos.iter().filter(|photo| self.belongs(photo, self.place) && self.matches(photo, &words)).collect();
+        let mut found = self.there(self.place);
+        found.retain(|photo| self.matches(photo, &words));
         found.sort_by(|a, b| when(b).cmp(&when(a)).then_with(|| ordner::names::order(&a.path, &b.path)));
         let all: Vec<_> = found.iter().map(|photo| (photo.id, when(photo), photo.shape())).collect();
         self.list = all.iter().map(|photo| photo.0).collect();
@@ -257,6 +357,9 @@ impl State {
     }
     /// Höhe von allem in der Zeitleiste
     pub fn length(&self) -> i32 {
+        if self.place == Place::People {
+            return people::length(self);
+        }
         self.rows.last().map_or(0, |row| row.top + row.height + EDGE)
     }
     fn scroll_to(&mut self, to: i32) {
@@ -342,6 +445,7 @@ impl State {
     /// Vergrößert um die Stelle `at` herum.
     fn zoom(&mut self, zoom: i32, at: (i32, i32)) {
         let Some(old) = self.picture_area() else { return };
+        let has_original = self.viewer.as_ref().is_some_and(|viewer| self.has_original(viewer.id));
         let viewer = self.viewer.as_mut().unwrap();
         if viewer.draft.is_some() {
             return;
@@ -353,7 +457,7 @@ impl State {
         }
         let place = |from: i32, at: i32| (i64::from(at - from) * i64::from(viewer.zoom) / i64::from(before)) as i32;
         let wanted = (at.0 - place(old.left, at.0), at.1 - place(old.top, at.1));
-        let (id, needs) = (viewer.id, !matches!(viewer.raw, Some((_, true))));
+        let (id, needs) = (viewer.id, !matches!(viewer.raw, Some((_, true))) && has_original);
         let new = self.picture_area().unwrap();
         let viewer = self.viewer.as_mut().unwrap();
         viewer.pan = (viewer.pan.0 + wanted.0 - new.left, viewer.pan.1 + wanted.1 - new.top);
@@ -361,6 +465,14 @@ impl State {
         if needs && !self.jobs.contains(&Job::Load(id, true)) {
             self.jobs.push(Job::Load(id, true));
         }
+    }
+    /// Dieses Bild bei Immich: es selbst oder dasselbe wie das auf diesem PC
+    pub fn far(&self, id: u32) -> Option<&Far> {
+        if id >= FAR { self.remote.get(id) } else { self.remote.mate(id) }
+    }
+    /// Lässt sich die Datei selbst zeigen? Von Immich gibt es sonst nur die große Vorschau.
+    pub fn has_original(&self, id: u32) -> bool {
+        !(FAR..LOOSE).contains(&id) || self.remote.get(id).is_some_and(|far| far.video.is_none() && head::kind(&far.photo.path) == Some(head::Kind::Shown))
     }
     /// Das vergrößerte Bild lässt sich nicht aus dem Fenster schieben.
     fn keep_near(&mut self) {
@@ -483,23 +595,53 @@ impl State {
         }
     }
     pub fn letter(&mut self, c: char) {
-        if self.has_name() {
-            self.name.put(c);
-        } else if self.typing {
-            self.search.put(c);
-            self.searched();
+        let search = self.is_search();
+        if let Some(field) = self.line() {
+            field.put(c);
+            if search {
+                self.searched();
+            }
         }
+    }
+    /// Die Zeile, in die gerade getippt wird
+    fn line(&mut self) -> Option<&mut Field> {
+        if self.has_name() {
+            return Some(&mut self.name);
+        }
+        if self.is_login() {
+            self.wrong = None;
+            return Some(if self.focus == Some(Act::Secret) { &mut self.secret } else { &mut self.address });
+        }
+        self.is_search().then_some(&mut self.search)
+    }
+    fn is_search(&self) -> bool {
+        self.typing && self.ask.is_none() && self.viewer.is_none()
+    }
+    fn is_login(&self) -> bool {
+        self.ask == Some(Ask::Immich) && !self.connecting && matches!(self.focus, Some(Act::Address | Act::Secret))
     }
     fn searched(&mut self) {
         self.scroll = 0;
+        self.found.clear();
+        let text = self.search.text();
+        if self.can_look && text.trim().chars().count() > 2 {
+            self.jobs.push(Job::Look(text));
+        }
         self.refresh();
+    }
+    /// Das fand Immich. Eine Antwort auf eine ältere Suche zählt nicht mehr.
+    pub fn looked(&mut self, text: &str, keys: &[immich::Key]) {
+        if self.search.text() == text {
+            self.found = keys.iter().filter_map(|key| self.remote.find(key)).collect();
+            self.refresh();
+        }
     }
     /// Wird gerade ein Name getippt?
     pub fn has_name(&self) -> bool {
         matches!(self.ask, Some(Ask::ToAlbum(_) | Ask::NewAlbum | Ask::RenameAlbum(_)))
     }
     pub fn is_typing(&self) -> bool {
-        self.has_name() || self.typing && self.ask.is_none() && self.viewer.is_none()
+        self.has_name() || self.is_login() || self.is_search()
     }
     /// Eine Taste mit ihrer Nummer aus Windows. Liefert, ob sie etwas getan hat.
     pub fn key(&mut self, key: u32, ctrl: bool, shift: bool) -> bool {
@@ -510,13 +652,12 @@ impl State {
         if self.is_typing() {
             let edit = match key { 37 => Some(Key::Left), 39 => Some(Key::Right), 36 => Some(Key::Home), 35 => Some(Key::End), 8 => Some(Key::Back), 46 => Some(Key::Delete), _ => None };
             if let Some(edit) = edit {
-                if self.has_name() {
-                    self.name.press(edit);
-                } else {
-                    self.search.press(edit);
-                    if matches!(edit, Key::Back | Key::Delete) {
-                        self.searched();
-                    }
+                let search = self.is_search();
+                if let Some(field) = self.line() {
+                    field.press(edit);
+                }
+                if search && matches!(edit, Key::Back | Key::Delete) {
+                    self.searched();
                 }
                 return true;
             }
@@ -538,6 +679,7 @@ impl State {
                 self.focus = Some(stops[next]);
                 self.typing = self.focus == Some(Act::Search);
             }
+            ENTER if self.is_login() => self.act(Act::Yes, false),
             ENTER if self.has_name() && !matches!(self.focus, Some(Act::No | Act::Album(_)) if self.keys) => self.act(Act::Yes, false),
             ENTER | SPACE if self.keys && self.focus.is_some() && !(key == SPACE && self.is_typing()) => self.act(self.focus.unwrap(), false),
             ESCAPE if self.ask.is_some() => self.act(Act::No, false),
@@ -551,8 +693,13 @@ impl State {
             }
             ESCAPE => self.act(Act::Unpick, false),
             70 if ctrl => (self.typing, self.focus) = (true, Some(Act::Search)),
-            65 if ctrl && !self.typing => self.chosen = self.list.iter().copied().collect(),
-            116 => self.jobs.push(Job::Scan),
+            65 if ctrl && !self.typing => self.chosen = self.list.iter().copied().filter(|&id| id < FAR).collect(),
+            116 => {
+                self.jobs.push(Job::Scan);
+                if self.link != Link::None {
+                    self.jobs.push(Job::Sync);
+                }
+            }
             _ if self.typing => return false,
             46 if self.cursor.is_some() || !self.chosen.is_empty() => self.act(Act::Delete, false),
             ENTER => {
@@ -612,8 +759,8 @@ impl State {
     /// Womit die Knöpfe gerade arbeiten: das geöffnete Foto, die gewählten oder das unter der Tastatur
     fn meant(&self) -> Vec<u32> {
         match &self.viewer {
-            Some(viewer) => [viewer.id].into(),
-            None if self.chosen.is_empty() => self.cursor.into_iter().collect(),
+            Some(viewer) => [viewer.id].into_iter().filter(|&id| is_own(id)).collect(),
+            None if self.chosen.is_empty() => self.cursor.into_iter().filter(|&id| is_own(id)).collect(),
             None => self.list.iter().copied().filter(|id| self.chosen.contains(id)).collect(),
         }
     }
@@ -623,13 +770,17 @@ impl State {
     }
     pub fn act(&mut self, act: Act, more: bool) {
         self.notice.clear();
-        let in_library = self.viewer.as_ref().is_none_or(|viewer| viewer.id < LOOSE);
+        let in_library = self.viewer.as_ref().is_none_or(|viewer| viewer.id < FAR);
         match act {
             Act::Place(place) => {
                 (self.place, self.scroll, self.cursor) = (place, 0, None);
                 self.chosen.clear();
                 self.search = Field::default();
+                self.found.clear();
                 self.refresh();
+                if let Some(group) = self.shown_group().filter(|group| group.kind == Kind::Person) {
+                    self.jobs.push(Job::Person(group.id));
+                }
             }
             Act::Span(span) => {
                 self.span = span;
@@ -641,7 +792,24 @@ impl State {
                 self.searched();
             }
             Act::Import => self.jobs.push(Job::Import),
-            Act::AddFolder => self.jobs.push(Job::AddFolder),
+            Act::Source => self.begin(Ask::Source, ""),
+            Act::AddFolder => {
+                (self.ask, self.focus) = (None, None);
+                self.jobs.push(Job::AddFolder);
+            }
+            // Mehr als ein Immich gibt es nicht.
+            Act::AddImmich if self.link != Link::None => {
+                (self.ask, self.focus) = (None, None);
+                self.act(Act::Place(Place::Immich), false);
+            }
+            Act::AddImmich => self.login(""),
+            Act::DropImmich => self.begin(Ask::DropImmich, ""),
+            Act::Retry => match &self.link {
+                Link::Bad(fail) if fail.needs_key() => self.login(&self.address.value()),
+                Link::Bad(_) => self.jobs.push(Job::Sync),
+                _ => {}
+            },
+            Act::Address | Act::Secret => self.focus = Some(act),
             Act::DropFolder(at) => self.begin(Ask::DropFolder(at), ""),
             Act::NewAlbum => self.begin(Ask::NewAlbum, ""),
             Act::RenameAlbum | Act::DropAlbum => {
@@ -650,6 +818,10 @@ impl State {
                 self.begin(if act == Act::DropAlbum { Ask::DropAlbum(id) } else { Ask::RenameAlbum(id) }, &name);
             }
             Act::Tile(id) if self.chosen.is_empty() && !more && self.place != Place::Deleted => self.open(id),
+            Act::Tile(id) | Act::Pick(id) if id >= FAR => {
+                self.cursor = Some(id);
+                self.notice = "Bilder von Immich lassen sich hier nur ansehen.".into();
+            }
             Act::Tile(id) | Act::Pick(id) => {
                 self.cursor = Some(id);
                 if !self.chosen.remove(&id) {
@@ -747,7 +919,10 @@ impl State {
                     self.put_into(id, ids);
                 }
             }
-            Act::No => (self.ask, self.focus) = (None, None),
+            Act::No => {
+                (self.ask, self.focus, self.wrong, self.connecting) = (None, None, None, false);
+                self.secret.wipe();
+            }
             Act::Yes => self.agree(),
             _ => {}
         }
@@ -763,7 +938,83 @@ impl State {
         self.jobs.push(Job::Save);
         self.refresh();
     }
+    /// Die Person oder das Album von Immich, das gerade zu sehen ist
+    pub fn shown_group(&self) -> Option<&Group> {
+        if let Place::Group(id) = self.place { self.remote.group(id) } else { None }
+    }
+    fn login(&mut self, address: &str) {
+        self.begin(Ask::Immich, "");
+        (self.address, self.secret, self.wrong) = (Field::wide(address, 300, false), Field::wide("", 256, true), None);
+        self.focus = Some(if address.is_empty() { Act::Address } else { Act::Secret });
+    }
+    /// Was im Dialog steht. `plain` = auch unverschlüsselt
+    pub fn entered(&self, plain: bool) -> Result<(Address, Secret), Fail> {
+        let address = Address::read(&self.address.value()).ok_or(Fail::Address)?;
+        let mut value = self.secret.value().into_bytes();
+        let secret = core::str::from_utf8(&value).ok().and_then(Secret::new).ok_or(Fail::Key);
+        immich::wipe(&mut value);
+        Ok((if plain && address.secure { address.plain() } else { address }, secret?))
+    }
+    fn connect(&mut self) {
+        let warned = self.wrong == Some(Fail::Plain);
+        self.wrong = match self.entered(false) {
+            _ if self.connecting => return,
+            Err(Fail::Key) if self.secret.is_empty() => None,
+            Err(fail) => Some(fail),
+            // Ohne Verschlüsselung erst, wenn der Hinweis zu lesen war
+            Ok((address, _)) if !address.secure && !warned => Some(Fail::Plain),
+            Ok(_) => {
+                self.connecting = true;
+                return self.jobs.push(Job::Connect(warned));
+            }
+        };
+        if self.wrong != Some(Fail::Plain) {
+            self.focus = Some(if self.wrong == Some(Fail::Address) { Act::Address } else { Act::Secret });
+        }
+    }
+    /// Die Anmeldung ist geglückt.
+    pub fn connected(&mut self, address: &Address, can_look: bool) {
+        self.act(Act::No, false);
+        (self.server, self.can_look, self.link) = (address.server(), can_look, Link::Busy);
+        self.address = Field::wide(&format!("{address}"), 300, false);
+        // Der Schlüssel kann zu jemand anderem gehören. Darum kommt die ganze Zeitleiste neu.
+        self.remote.swept = 0;
+        self.notice = "Mit Immich verbunden".into();
+        self.jobs.push(Job::Sync);
+    }
+    pub fn refused(&mut self, fail: Fail) {
+        if core::mem::take(&mut self.connecting) {
+            self.focus = Some(match fail { Fail::Plain => Act::No, Fail::Key | Fail::Rights(_) => Act::Secret, _ => Act::Address });
+            self.wrong = Some(fail);
+        }
+    }
+    /// Hier ist danach nichts mehr von Immich, dort ändert sich nichts.
+    pub fn disconnect(&mut self) {
+        (self.remote, self.link, self.can_look) = (Remote::default(), Link::None, false);
+        self.server.clear();
+        self.found.clear();
+        self.faces.clear();
+        self.thumbs.retain(|&id, _| id < FAR);
+        if matches!(self.place, Place::Immich | Place::People | Place::Group(_)) {
+            self.place = Place::All;
+        }
+        self.remote_changed();
+    }
+    /// Das Verzeichnis von Immich oder die Prüfsummen haben sich geändert.
+    pub fn remote_changed(&mut self) {
+        self.remote.pair(&self.library);
+        if matches!(self.place, Place::Group(id) if self.remote.group(id).is_none()) {
+            self.place = Place::Immich;
+        }
+        if self.viewer.as_ref().is_some_and(|viewer| self.photo(viewer.id).is_none()) {
+            self.viewer = None;
+        }
+        self.refresh();
+    }
     fn agree(&mut self) {
+        if self.ask == Some(Ask::Immich) {
+            return self.connect();
+        }
         let name = String::from(self.name.text().trim());
         // Ohne Namen gibt es kein Album, der Dialog bleibt offen.
         if self.has_name() && name.is_empty() {
@@ -807,7 +1058,11 @@ impl State {
                 self.jobs.extend([Job::Save, Job::Scan]);
                 self.act(Act::Place(Place::All), false);
             }
-            Ask::DropFolder(_) => {}
+            Ask::DropImmich => {
+                self.disconnect();
+                self.jobs.push(Job::Disconnect);
+            }
+            Ask::DropFolder(_) | Ask::Source | Ask::Immich => {}
         }
     }
     /// Diese Fotos sind gelöscht oder wieder da. Ist eins davon geöffnet, kommt das nächste.
@@ -815,7 +1070,7 @@ impl State {
         let old = self.viewer.as_ref().and_then(|viewer| self.list.iter().position(|&id| id == viewer.id));
         self.chosen.clear();
         self.refresh();
-        let Some(viewer) = self.viewer.as_ref().filter(|viewer| viewer.id < LOOSE) else { return };
+        let Some(viewer) = self.viewer.as_ref().filter(|viewer| viewer.id < FAR) else { return };
         // Ein Favorit, der keiner mehr ist, bleibt offen, bis man weitergeht.
         if self.photo(viewer.id).is_some_and(|photo| photo.place == Where::Here) {
             return;
@@ -893,6 +1148,10 @@ impl State {
         let new = if full(&new) { free(&new, false, false, full)? } else { new };
         Some(join(&folder, &new))
     }
+}
+/// Nur mit Fotos auf diesem PC lässt sich etwas machen.
+fn is_own(id: u32) -> bool {
+    !(FAR..LOOSE).contains(&id)
 }
 /// `1 Foto`, `1.234 Fotos`
 pub fn amount(count: usize) -> String {
@@ -1163,7 +1422,7 @@ mod tests {
             window.draw();
             seen.push(window.0.focus.unwrap());
         }
-        assert!(seen.contains(&Act::Import) && seen.contains(&Act::Span(Span::Years)) && seen.contains(&Act::AddFolder) && seen.contains(&Act::Search));
+        assert!(seen.contains(&Act::Import) && seen.contains(&Act::Span(Span::Years)) && seen.contains(&Act::Source) && seen.contains(&Act::Search));
         // Winzig und leer darf es auch sein.
         for (width, height) in [(1, 1), (300, 90), (820, 400)] {
             window.0.resize(width, height, Scale::ONE);

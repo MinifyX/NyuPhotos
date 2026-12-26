@@ -7,6 +7,7 @@ extern crate alloc;
 
 pub mod avif;
 pub mod color;
+pub mod connect;
 pub mod field;
 pub mod head;
 pub mod immich;
@@ -14,6 +15,7 @@ pub mod json;
 pub mod library;
 pub mod line;
 pub mod paint;
+pub mod people;
 pub mod recipe;
 pub mod remote;
 pub mod sha1;

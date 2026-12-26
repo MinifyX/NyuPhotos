@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Zeichnet das ganze Fenster.
-use crate::{library::Where, line::{Content, Span}, paint::*, recipe::FULL, state::*, time};
+use crate::{connect, head, library::Where, line::{Content, Span}, paint::*, people, recipe::FULL, remote::{Kind, FAR}, state::*, time};
 use alloc::{format, string::String, vec::Vec};
 use grafik::{sign::*, theme::*, Canvas, Rect, Surface, TextCache, BOLD, NORMAL};
 
@@ -17,6 +17,7 @@ pub fn draw(state: &mut State, surface: &mut Surface, cache: &mut TextCache) {
         side(state, &mut ui);
         grid(state, &mut ui);
         head(state, &mut ui);
+        connect::trouble(state, &mut ui);
         foot(state, &mut ui);
     }
     if let Some(ask) = &state.ask {
@@ -33,6 +34,9 @@ fn title(state: &State) -> String {
         Place::Deleted => "Zuletzt gelöscht".into(),
         Place::Album(id) => state.library.albums.iter().find(|album| album.id == id).map_or("Album".into(), |album| album.name.clone()),
         Place::Folder(at) => folder_name(state, at),
+        Place::Immich => "Immich".into(),
+        Place::People => "Personen".into(),
+        Place::Group(id) => state.remote.group(id).map_or("Immich".into(), |group| people::name(group).into()),
     }
 }
 fn folder_name(state: &State, at: usize) -> String {
@@ -48,43 +52,52 @@ fn side(state: &State, ui: &mut Ui) {
         Rect::sized(8, *y - ROW, area.width() - 17, ROW - 2)
     };
     let number = |place| match state.count(place) { 0 => String::new(), count => ordner::names::number(count as u64) };
-    for (mark, text, place) in [(PICTURE, "Alle Fotos", Place::All), (HEART, "Favoriten", Place::Favorites), (BIN, "Zuletzt gelöscht", Place::Deleted)] {
-        ui.row(row(&mut y), mark, text, &number(place), state.place == place, Act::Place(place));
+    let shown = state.shown_group();
+    let has_people = state.remote.groups.iter().any(|group| group.kind == Kind::Person);
+    for (mark, text, place) in [(PICTURE, "Alle Fotos", Place::All), (HEART, "Favoriten", Place::Favorites), (PERSON, "Personen", Place::People), (BIN, "Zuletzt gelöscht", Place::Deleted)] {
+        if place == Place::People && !has_people {
+            continue;
+        }
+        let on = state.place == place || place == Place::People && shown.is_some_and(|group| group.kind == Kind::Person);
+        ui.row(row(&mut y), mark, text, &number(place), on, Act::Place(place));
     }
     let label = |ui: &mut Ui, y: &mut i32, text: &str| {
         ui.text(&NORMAL, SMALL_SIZE, &Rect::sized(18, *y + 8, 180, 22), text, MUTED);
         *y += 34;
     };
     label(ui, &mut y, "Alben");
-    // Unten müssen die Ordner noch Platz haben.
-    let folders = state.library.folders.len() as i32;
+    // Unten müssen die Quellen noch Platz haben.
+    let folders = state.library.folders.len() as i32 + i32::from(state.link != Link::None);
     let room = ((area.height() - y - 3 * ROW - 34 - folders.min(4) * 46) / ROW).max(1) as usize;
     // Das offene Album ist immer dabei.
-    let albums = &state.library.albums;
-    let open = albums.iter().position(|album| state.place == Place::Album(album.id)).unwrap_or(0);
+    let far = state.remote.groups.iter().filter(|group| group.kind == Kind::Album).map(|group| (CLOUD, &group.name, Place::Group(group.id)));
+    let albums: Vec<(&[Stroke], &String, Place)> = state.library.albums.iter().map(|album| (ALBUM, &album.name, Place::Album(album.id))).chain(far).collect();
+    let open = albums.iter().position(|album| state.place == album.2).unwrap_or(0);
     let from = (open + 1).saturating_sub(room);
-    for album in albums.iter().skip(from).take(room) {
-        let place = Place::Album(album.id);
-        ui.row(row(&mut y), ALBUM, &album.name, &number(place), state.place == place, Act::Place(place));
+    for &(mark, name, place) in albums.iter().skip(from).take(room) {
+        ui.row(row(&mut y), mark, name, &number(place), state.place == place, Act::Place(place));
     }
     ui.row(row(&mut y), PLUS, "Neues Album", "", false, Act::NewAlbum);
-    label(ui, &mut y, "Ordner");
-    for at in 0..state.library.folders.len() {
+    label(ui, &mut y, "Quellen");
+    let immich = (state.link != Link::None).then_some(IMMICH);
+    for at in (0..state.library.folders.len()).chain(immich) {
         if y + 46 + ROW > area.bottom {
             break;
         }
-        let (place, act) = (Place::Folder(at), Act::Place(Place::Folder(at)));
+        let (place, drop) = if at == IMMICH { (Place::Immich, Act::DropImmich) } else { (Place::Folder(at), Act::DropFolder(at)) };
+        let act = Act::Place(place);
         let one = Rect::sized(8, y, area.width() - 17, 44);
         y += 46;
-        if state.place == place || ui.hot == Some(act) || ui.hot == Some(Act::DropFolder(at)) {
+        if state.place == place || ui.hot == Some(act) || ui.hot == Some(drop) {
             ui.canvas.rounded(&one, CONTROL_RADIUS, if state.place == place { HAIRLINE } else { ELEVATED });
         }
         if ui.focus == Some(act) {
             ui.canvas.field(&one, CONTROL_RADIUS, INK, ELEVATED);
         }
-        sign(ui.canvas, if at == 0 { MONITOR } else { FOLDER }, one.left + 10, one.top + 13, 18, INK);
-        let path = ordner::names::text(&state.library.folders[at]);
+        sign(ui.canvas, match at { 0 => MONITOR, IMMICH => PICTURE, _ => FOLDER }, one.left + 10, one.top + 13, 18, INK);
+        let path = state.library.folders.get(at).map_or(String::new(), |path| ordner::names::text(path));
         let (name, below) = match (at, state.away.contains(&at)) {
+            (IMMICH, _) => ("Immich".into(), connect::short(state)),
             (_, true) => (folder_name(state, at), "Nicht angeschlossen".into()),
             (0, _) => ("Dieser PC".into(), folder_name(state, 0)),
             _ => (folder_name(state, at), path),
@@ -93,17 +106,22 @@ fn side(state: &State, ui: &mut Ui) {
         ui.text(&NORMAL, TEXT_SIZE, &text, &name, INK);
         ui.text(&NORMAL, 12, &text.moved(0, 18), &below, MUTED);
         ui.hit(one, act);
-        if at > 0 && matches!(ui.hot, Some(hot) if hot == act || hot == Act::DropFolder(at)) {
+        if at > 0 && matches!(ui.hot, Some(hot) if hot == act || hot == drop) {
             let cross = Rect::sized(one.right - 28, one.top + 11, 22, 22);
-            if ui.hot == Some(Act::DropFolder(at)) {
+            if ui.hot == Some(drop) {
                 ui.canvas.rounded(&cross, 6, BORDER);
             }
             sign(ui.canvas, CROSS, cross.left + 3, cross.top + 3, 16, MUTED);
-            ui.hit(cross, Act::DropFolder(at));
+            ui.hit(cross, drop);
+        } else if at == IMMICH {
+            let mark = match state.link { Link::Bad(_) => WARNING, Link::Busy => RESTART, _ => CHECK };
+            sign(ui.canvas, mark, one.right - 26, one.top + 14, 16, MUTED);
         }
     }
-    ui.row(row(&mut y), PLUS, "Ordner hinzufügen", "", false, Act::AddFolder);
+    ui.row(row(&mut y), PLUS, "Quelle verbinden", "", false, Act::Source);
 }
+/// Immich steht in der Seitenleiste nach den Ordnern.
+const IMMICH: usize = usize::MAX;
 fn head(state: &State, ui: &mut Ui) {
     let area = state.frame().head;
     ui.canvas.fill(&area, SURFACE);
@@ -134,7 +152,7 @@ fn head(state: &State, ui: &mut Ui) {
     if let Place::Album(_) = state.place {
         ui.button(place(&mut right, Ui::wide("Entfernen", false)), None, "Entfernen", Look::Plain, Act::DropAlbum);
         ui.button(place(&mut right, Ui::wide("Umbenennen", false)), None, "Umbenennen", Look::Plain, Act::RenameAlbum);
-    } else if state.place != Place::Deleted {
+    } else if state.is_own() && state.place != Place::Deleted {
         ui.button(place(&mut right, Ui::wide("Importieren", true)), Some(PLUS), "Importieren", Look::Plain, Act::Import);
     }
     let name = title(state);
@@ -147,6 +165,9 @@ fn head(state: &State, ui: &mut Ui) {
     if !state.search.is_empty() {
         let field = ui.hits.last().unwrap().area;
         ui.hit(Rect { left: field.right - 34, ..field }, Act::Clear);
+    }
+    if state.place == Place::People {
+        return ui.text(&BOLD, 17, &Rect { right: right - 4, ..line }, &name, INK);
     }
     let switch = place(&mut right, all);
     ui.canvas.rounded(&switch, CONTROL_RADIUS, ELEVATED);
@@ -168,10 +189,14 @@ fn head(state: &State, ui: &mut Ui) {
 fn grid(state: &State, ui: &mut Ui) {
     let area = state.frame().grid;
     ui.canvas.fill(&area, SURFACE);
-    if state.list.is_empty() {
+    let is_people = state.place == Place::People && state.length() > 0;
+    if state.list.is_empty() && !is_people {
         return empty(state, ui, &area);
     }
     let first = ui.hits.len();
+    if is_people {
+        people::draw(state, ui);
+    }
     let mut canvas = ui.canvas.clipped(&area);
     for row in state.rows.iter().filter(|row| row.top + row.height > state.scroll && row.top < state.scroll + area.height()) {
         let y = area.top + row.top - state.scroll;
@@ -204,10 +229,29 @@ fn grid(state: &State, ui: &mut Ui) {
                 }
                 let hot = matches!(ui.hot, Some(Act::Tile(id) | Act::Pick(id)) if id == tile.id);
                 ui.hits.push(Hit { area: one.meet(&area), act: Act::Tile(tile.id), stop: false });
-                if photo.favorite && state.place != Place::Deleted {
-                    let place = Rect::sized(one.right - 30, one.bottom - 30, 24, 24);
-                    canvas.pill(&place, DARK);
-                    heart(&mut canvas, place.left + 5, place.top + 5, 14, 0xffffff);
+                // Von rechts nach links: Herz, Wolke, Dauer
+                let mut right = one.right - 6;
+                let mut pill = |canvas: &mut Canvas, width: i32| {
+                    right -= width + 4;
+                    let place = Rect::sized(right + 4, one.bottom - 30, width, 24);
+                    (place.left > one.left).then(|| canvas.pill(&place, DARK)).map(|()| place)
+                };
+                if state.is_liked(photo) && state.place != Place::Deleted {
+                    if let Some(place) = pill(&mut canvas, 24) {
+                        heart(&mut canvas, place.left + 5, place.top + 5, 14, 0xffffff);
+                    }
+                }
+                if let Some(far) = state.remote.get(tile.id) {
+                    if let Some(place) = pill(&mut canvas, 24) {
+                        sign(&mut canvas, CLOUD, place.left + 5, place.top + 5, 14, 0xffffff);
+                    }
+                    if let Some(ms) = far.video {
+                        let text = if ms > 0 { connect::length(ms) } else { "Video".into() };
+                        if let Some(place) = pill(&mut canvas, NORMAL.width(&text, 12) + 34) {
+                            sign(&mut canvas, FILM, place.left + 8, place.top + 5, 14, 0xffffff);
+                            canvas.text(ui.cache, &NORMAL, 12, place.left + 26, place.top + 4, &text, 0xffffff);
+                        }
+                    }
                 }
                 if let Where::Bin(_, when) = &photo.place {
                     let left = (crate::library::KEPT_DAYS - (state.now - when) / time::DAY).max(0);
@@ -218,7 +262,7 @@ fn grid(state: &State, ui: &mut Ui) {
                         canvas.text(ui.cache, &NORMAL, 12, place.left + 8, place.top + 3, &text, 0xffffff);
                     }
                 }
-                if hot || chosen || !state.chosen.is_empty() {
+                if (hot || chosen || !state.chosen.is_empty()) && tile.id < FAR {
                     let place = Rect::sized(one.left + 8, one.top + 8, 24, 24);
                     canvas.pill(&place, 0xffffff);
                     canvas.pill(&place.grown(-2), if chosen { ACCENT } else { 0x9a99a1 });
@@ -240,12 +284,18 @@ fn grid(state: &State, ui: &mut Ui) {
 }
 fn empty(state: &State, ui: &mut Ui, area: &Rect) {
     let (head, text) = if !state.search.is_empty() {
-        ("Nichts gefunden", "Gesucht wird in Namen, Ordnern, Alben und im Datum, zum Beispiel „Dezember 2026“.")
+        ("Nichts gefunden", if state.link == Link::None {
+            "Gesucht wird in Namen, Ordnern, Alben und im Datum, zum Beispiel „Dezember 2026“."
+        } else {
+            "Gesucht wird in Namen, Ordnern, Alben, Personen, Orten und im Datum, zum Beispiel „Dezember 2026“."
+        })
     } else {
         match state.place {
             _ if state.busy && state.place != Place::Deleted => ("Fotos werden gelesen", "Das dauert nur einen Augenblick."),
             Place::Deleted => ("Nichts gelöscht", "Gelöschte Fotos bleiben 30 Tage hier und lassen sich zurückholen."),
             Place::Favorites => ("Noch keine Favoriten", "Das Herz an einem Foto legt es hier ab."),
+            _ if !state.is_own() && state.link == Link::Busy => ("Immich wird gelesen", "Beim ersten Mal dauert das bei vielen Bildern ein paar Minuten."),
+            Place::Immich | Place::Group(_) | Place::People => ("Hier ist noch nichts", "Was bei Immich dazukommt, steht nach dem nächsten Abgleich hier."),
             Place::Album(_) => ("Das Album ist leer", "Fotos auswählen und auf „Zum Album“ klicken."),
             Place::Folder(at) if state.away.contains(&at) => ("Nicht angeschlossen", "Die Fotos sind wieder da, sobald der Datenträger angeschlossen ist."),
             _ => ("Noch keine Fotos", "Lege Bilder in den Ordner „Bilder“ oder hole sie mit „Importieren“ von einem Stick oder einer Kamera."),
@@ -277,7 +327,7 @@ fn foot(state: &State, ui: &mut Ui) {
     ui.canvas.fill(&area, CANVAS);
     ui.canvas.fill(&Rect { bottom: area.top + 1, ..area }, HAIRLINE);
     let line = Rect { left: area.left + EDGE, right: area.right - EDGE, ..area };
-    let mut count = amount(state.list.len());
+    let mut count = if state.place == Place::People { match people::list(state).len() { 1 => "1 Person".into(), count => format!("{} Personen", ordner::names::number(count as u64)) } } else { amount(state.list.len()) };
     if state.others > 0 && state.place == Place::All {
         count += &format!(", {} in Formaten, die Fotos noch nicht zeigt", ordner::names::number(state.others as u64));
     }
@@ -286,6 +336,10 @@ fn foot(state: &State, ui: &mut Ui) {
         (INFO, state.notice.as_str())
     } else if state.busy {
         (RESTART, "Fotos werden gelesen")
+    } else if let Link::Bad(_) = state.link {
+        (WARNING, "Immich fehlt gerade. Nichts davon gilt als gelöscht.")
+    } else if state.link == Link::Busy {
+        (RESTART, "Immich wird abgeglichen")
     } else if state.place == Place::Deleted {
         (INFO, "Nach 30 Tagen endgültig weg")
     } else {
@@ -309,13 +363,13 @@ fn viewer(state: &State, ui: &mut Ui) {
         _ => {
             let (middle, y) = ((stage.left + stage.right) / 2, (stage.top + stage.bottom) / 2);
             sign(ui.canvas, if viewer.failed { WARNING } else { PICTURE }, middle - 20, y - 40, 40, CONTROL);
-            let text = if viewer.failed { "Dieses Bild lässt sich nicht öffnen" } else { "Wird geöffnet" };
+            let text = if viewer.failed && viewer.id >= FAR && matches!(state.link, Link::Bad(_)) { "Immich ist nicht da, und das Bild ist hier noch nicht geladen" } else if viewer.failed { "Dieses Bild lässt sich nicht öffnen" } else { "Wird geöffnet" };
             let wide = NORMAL.width(text, TEXT_SIZE);
             ui.text(&NORMAL, TEXT_SIZE, &Rect::sized(middle - wide / 2, y + 12, wide + 1, 22), text, FAINT);
         }
     }
     let middle = (stage.top + stage.bottom) / 2;
-    let in_library = viewer.id < LOOSE;
+    let in_library = viewer.id < FAR;
     if let Some(draft) = &viewer.draft {
         crop(state, ui, draft.crop);
     } else {
@@ -422,18 +476,50 @@ fn info(state: &State, ui: &mut Ui, area: Rect) {
     row(ui, &mut y, PICTURE, &photo.name(), "");
     row(ui, &mut y, CLOCK, &time::full(photo.taken, state.now), "");
     let size = if photo.width > 0 { format!("{} × {}", photo.width, photo.height) } else { "Größe unbekannt".into() };
-    row(ui, &mut y, ZOOM, &size, &ordner::names::size(photo.size));
+    let far = state.far(viewer.id);
+    let ours = !(FAR..LOOSE).contains(&viewer.id);
+    row(ui, &mut y, ZOOM, &size, &if photo.size > 0 { ordner::names::size(photo.size) } else { String::new() });
+    if let Some(far) = far.filter(|far| !far.spot.is_empty()) {
+        row(ui, &mut y, SPOT, &far.spot, "");
+    }
+    if let Some(ms) = far.and_then(|far| far.video) {
+        row(ui, &mut y, FILM, "Video", &if ms > 0 { connect::length(ms) } else { String::new() });
+    }
+    if far.is_some_and(|far| far.photo.favorite) {
+        row(ui, &mut y, HEART, "Favorit bei Immich", "");
+    }
     y += 14;
     ui.head(left, y, width, "Liegt hier");
     y += 32;
     let folder = ordner::names::parent(&photo.path).map_or(String::new(), |path| ordner::names::text(&path));
-    row(ui, &mut y, MONITOR, "Dieser PC", "Original");
-    y = ui.lines(SMALL_SIZE, left + 30, y - 6, width - 30, &folder, MUTED) + 14;
+    if ours {
+        row(ui, &mut y, MONITOR, "Dieser PC", "Original");
+        y = ui.lines(SMALL_SIZE, left + 30, y - 6, width - 30, &folder, MUTED) + 14;
+    }
+    if let Some(far) = far {
+        row(ui, &mut y, PICTURE, "Immich", "Original");
+        y = ui.lines(SMALL_SIZE, left + 30, y - 6, width - 30, &state.server, MUTED) + 14;
+        let text = match (ours, far.video, head::kind(&photo.path)) {
+            (true, ..) => "",
+            (_, Some(_), _) => "Zu sehen ist das Standbild. Abspielen kann Fotos Videos noch nicht.",
+            (.., Some(head::Kind::Shown)) => "Ansehen geht hier, ändern in Immich.",
+            _ => "Dieses Format öffnet Fotos noch nicht. Zu sehen ist die große Vorschau von Immich.",
+        };
+        if !text.is_empty() {
+            y = ui.lines(SMALL_SIZE, left, y, width, text, MUTED) + 16;
+        }
+        let people = connect::groups(state, viewer.id, Kind::Person);
+        if !people.is_empty() {
+            ui.head(left, y, width, "Personen");
+            y = ui.lines(TEXT_SIZE, left, y + 28, width, &people.join(", "), INK) + 16;
+        }
+    }
     if viewer.id >= LOOSE {
         ui.lines(SMALL_SIZE, left, y, width, "Dieses Foto gehört nicht zur Mediathek. Bearbeiten geht, wenn sein Ordner dazugehört.", MUTED);
         return;
     }
-    let albums: Vec<&str> = state.library.albums.iter().filter(|album| album.photos.contains(&photo.id)).map(|album| album.name.as_str()).collect();
+    let mut albums: Vec<&str> = state.library.albums.iter().filter(|album| album.photos.contains(&photo.id)).map(|album| album.name.as_str()).collect();
+    albums.extend(connect::groups(state, viewer.id, Kind::Album));
     if !albums.is_empty() {
         ui.head(left, y, width, "Alben");
         y = ui.lines(TEXT_SIZE, left, y + 28, width, &albums.join(", "), INK) + 16;
@@ -454,13 +540,20 @@ fn dialog(state: &State, ask: &Ask, ui: &mut Ui) {
     ui.canvas.blend(&Rect::new(0, 0, width, height), 0x000000, 90);
     let name = |id: u32| state.library.albums.iter().find(|album| album.id == id).map_or("", |album| album.name.as_str());
     let (head, text, yes, look) = match ask {
-        Ask::Delete(ids) => (format!("{} löschen?", amount(ids.len())), "Liegt nur auf diesem PC. 30 Tage lang lässt es sich unter „Zuletzt gelöscht“ zurückholen.".into(), "Löschen", Look::Danger),
+        Ask::Delete(ids) => (format!("{} löschen?", amount(ids.len())), match ids.iter().filter(|&&id| state.remote.mate(id).is_some()).count() {
+            0 => "Liegt nur auf diesem PC. 30 Tage lang lässt es sich unter „Zuletzt gelöscht“ zurückholen.",
+            count if count == ids.len() => "Gelöscht wird nur auf diesem PC, bei Immich bleibt es. Zurückholen geht hier 30 Tage lang.",
+            _ => "Gelöscht wird nur auf diesem PC. Einige liegen auch bei Immich und bleiben dort. Zurückholen geht 30 Tage lang.",
+        }.into(), "Löschen", Look::Danger),
         Ask::Destroy(ids) => (format!("{} endgültig löschen?", amount(ids.len())), "Das lässt sich nicht rückgängig machen.".into(), "Endgültig löschen", Look::Danger),
         Ask::ToAlbum(ids) => (format!("{} zu einem Album", amount(ids.len())), String::new(), "Neues Album", Look::Main),
         Ask::NewAlbum => ("Neues Album".into(), String::new(), "Anlegen", Look::Main),
         Ask::RenameAlbum(_) => ("Album umbenennen".into(), String::new(), "Umbenennen", Look::Main),
         Ask::DropAlbum(id) => (format!("Album „{}“ entfernen?", name(*id)), "Die Fotos darin bleiben in der Mediathek.".into(), "Entfernen", Look::Main),
         Ask::DropFolder(at) => (format!("„{}“ aus Fotos nehmen?", folder_name(state, *at)), "Der Ordner und seine Bilder bleiben, wo sie sind.".into(), "Herausnehmen", Look::Main),
+        Ask::DropImmich => ("Immich trennen?".into(), "Der Schlüssel und alles, was hier von Immich gespeichert ist, wird gelöscht. Auf dem Server ändert sich nichts.".into(), "Trennen", Look::Main),
+        Ask::Source => return connect::source(state, ui),
+        Ask::Immich => return connect::immich(state, ui),
     };
     let albums: &[crate::Album] = if matches!(ask, Ask::ToAlbum(_)) { &state.library.albums } else { &[] };
     let shown = albums.len().min(((height - 260) / ROW).clamp(1, 8) as usize);
@@ -468,11 +561,8 @@ fn dialog(state: &State, ask: &Ask, ui: &mut Ui) {
     let field = if state.has_name() { 50 } else { 0 };
     let words = if text.is_empty() { 0 } else { 52 };
     let high = 24 + 34 + list + field + words + 58;
-    let card = Rect::sized((width - 440) / 2, ((height - high) / 2).max(8), 440, high);
-    ui.hits.push(Hit { area: Rect::new(0, 0, width, height), act: Act::Card, stop: false });
-    ui.canvas.field(&card, WINDOW_RADIUS, BORDER, SURFACE);
+    let card = connect::card(state, ui, high, &head);
     let (left, inner) = (card.left + 24, card.width() - 48);
-    ui.text(&BOLD, 17, &Rect::sized(left, card.top + 20, inner, 26), &head, INK);
     let mut y = card.top + 58;
     for album in &albums[..shown] {
         ui.row(Rect::sized(left - 8, y, inner + 16, ROW - 2), ALBUM, &album.name, &ordner::names::number(state.count(Place::Album(album.id)) as u64), false, Act::Album(album.id));
@@ -485,9 +575,5 @@ fn dialog(state: &State, ask: &Ask, ui: &mut Ui) {
     if !text.is_empty() {
         ui.lines(TEXT_SIZE, left, y, inner, &text, MUTED);
     }
-    let wide = Ui::wide(yes, false);
-    let row = Rect::sized(card.right - 24 - wide, card.bottom - 54, wide, 34);
-    let cancel = Ui::wide("Abbrechen", false);
-    ui.button(Rect::sized(row.left - 8 - cancel, row.top, cancel, 34), None, "Abbrechen", Look::Plain, Act::No);
-    ui.button(row, None, yes, look, Act::Yes);
+    connect::buttons(ui, &card, yes, look);
 }
