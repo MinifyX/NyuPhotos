@@ -1,0 +1,23 @@
+[package]
+name = "fotos"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "fotos"
+test = false
+
+[dependencies]
+bridge = { workspace = true }
+nt = { workspace = true }
+base = { workspace = true }
+client = { workspace = true }
+gui = { workspace = true }
+grafik = { workspace = true }
+ordner = { workspace = true }
+mediathek = { path = "../mediathek" }
+papierkorb = { workspace = true }
+
+[build-dependencies]
+grafik = { workspace = true }

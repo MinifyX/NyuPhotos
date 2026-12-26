@@ -1,0 +1,9 @@
+# Unsere Windows-Bibliotheken. Rust bringt den Linker mit, ein Windows-SDK ist nicht nötig.
+[target.x86_64-pc-windows-msvc]
+linker = "rust-lld"
+rustflags = ["-C", "link-arg=/NODEFAULTLIB"]
+
+# Dasselbe für 32-Bit-Programme
+[target.i686-pc-windows-msvc]
+linker = "rust-lld"
+rustflags = ["-C", "link-arg=/NODEFAULTLIB"]

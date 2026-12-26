@@ -1,0 +1,59 @@
+# Was nie in ein Repo darf: Schlüssel, Kennwörter, Tokens und private Mailadressen. Dieselbe Datei liegt in NyuOS-Design und in jedem App-Repo.
+# Ausnahmen immer so eng wie möglich: eine Regel und einzelne Dateien.
+title = "NyuOS"
+
+[extend]
+useDefault = true
+
+[[rules]]
+id = "mailadresse"
+description = "Mailadresse, die nicht zu NyuOS gehört"
+regex = '''(?i)\b[a-z0-9._%+-]*[a-z0-9_]@[a-z0-9](?:[a-z0-9-]*\.)+[a-z]{2,}\b'''
+keywords = ["@"]
+[[rules.allowlists]]
+description = "Eigene Adressen, Beispiele, GitHub, das Malzeichen für Matrizen in Python und Dateinamen wie bild@2x.png"
+regexTarget = "match"
+regexes = [
+    '''(?i)@(?:[a-z0-9-]+\.)*(?:example\.(?:com|net|org)|example|invalid|test)$''',
+    '''(?i)@(?:nyuos\.de|users\.noreply\.github\.com)$''',
+    '''^(?:noreply@anthropic\.com|noreply@github\.com|git@github\.com)$''',
+    '''@np\.array$''',
+    '''(?i)@[1-9]x\.(?:png|jpg|webp|svg)$''',
+]
+
+[[rules]]
+id = "kennwort"
+description = "Kennwort im Klartext"
+regex = '''(?i)(?:kennwort|passwort)[\w-]*["']?\s*[:=]\s*["']([^\s"']{8,})["']'''
+entropy = 3.3
+keywords = ["kennwort", "passwort"]
+
+[[allowlists]]
+description = "Testschlüssel für SSH und TLS, nur für die Prüfungen erzeugt. keys.rs nennt Anfang und Ende einer Schlüsseldatei"
+targetRules = ["private-key"]
+condition = "OR"
+paths = [
+    '''^os/ssh/pruef/(?:rsa|ed25519|ecdsa)(?:-ctr|-gcm)?$''',
+    '''^os/ssh/src/keys\.rs$''',
+    '''^os/tls/pruef/(?:server|zeit|zeit-2040)\.pem$''',
+]
+
+[[allowlists]]
+description = "Namen von Zeitzonen und Prüfwerte, die nur wie Schlüssel aussehen"
+targetRules = ["generic-api-key"]
+paths = [
+    '''^(?:os/)?nt/src/zone\.rs$''',
+    '''^os/windows/pruefung/src/vault\.(?:rs|txt)$''',
+    '''^os/krypto/src/tests\.rs$''',
+]
+
+[[allowlists]]
+description = "Erfundenes Token: Die Zwischenablage soll es als geheim erkennen"
+targetRules = ["github-pat"]
+paths = ['''^os/kernel/src/clipboard\.rs$''']
+
+[[allowlists]]
+description = "Namen von Verfahren im SSH-Protokoll"
+targetRules = ["mailadresse"]
+regexTarget = "match"
+regexes = ['''@(?:openssh\.com|libssh\.org)$''']

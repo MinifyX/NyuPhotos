@@ -1,0 +1,29 @@
+/target/
+/ausgabe/
+
+# Schlüssel und Zugangsdaten, gehört in jedes Repo (os/auszug/auszug.py nimmt alles ab hier mit)
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+*.p8
+*.jks
+*.keystore
+*.kdbx
+*.ppk
+id_rsa*
+id_dsa*
+id_ecdsa*
+id_ed25519*
+credentials*.json
+.npmrc
+.pypirc
+.netrc
+_netrc
+.git-credentials
+# Zertifikate ohne Schlüssel und Testschlüssel, nur für Prüfungen erzeugt
+!/os/daten/*zertifikate.pem
+!/os/tls/pruef/*.pem

@@ -1,0 +1,27 @@
+[workspace]
+resolver = "2"
+members = ["mediathek", "fotos"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/MinifyX/NyuPhotos"
+
+[workspace.dependencies]
+nt = { git = "https://github.com/MinifyX/NyuKit", tag = "v1" }
+grafik = { git = "https://github.com/MinifyX/NyuKit", tag = "v1" }
+ordner = { git = "https://github.com/MinifyX/NyuKit", tag = "v1" }
+base = { git = "https://github.com/MinifyX/NyuKit", tag = "v1" }
+bridge = { git = "https://github.com/MinifyX/NyuKit", tag = "v1" }
+client = { git = "https://github.com/MinifyX/NyuKit", tag = "v1" }
+gui = { git = "https://github.com/MinifyX/NyuKit", tag = "v1" }
+papierkorb = { git = "https://github.com/MinifyX/NyuKit", tag = "v1" }
+
+[profile.dev]
+panic = "abort"
+opt-level = 1
+
+[profile.release]
+panic = "abort"
+overflow-checks = true

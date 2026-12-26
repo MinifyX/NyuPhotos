@@ -1,0 +1,1083 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Was das Fenster gerade zeigt und was Maus und Tastatur daran ändern. Was nur das Betriebssystem kann, steht danach als Auftrag in `jobs`.
+use crate::{field::{Field, Key}, head, library::*, line::{self, Content, Row, Span}, paint::Hit, recipe::*, time, Moment, Path, Recipe};
+use alloc::{collections::{BTreeMap, BTreeSet}, format, string::String, vec::Vec};
+use grafik::{png::Picture, Rect};
+
+/// Fotos, die nicht zur Mediathek gehören, aber von hier geöffnet wurden, haben Nummern ab hier.
+pub const LOOSE: u32 = 0xf000_0000;
+/// So stark lässt sich höchstens vergrößern, in Hundertsteln der Größe, die ins Fenster passt.
+const MOST_ZOOM: i32 = 1600;
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Place {
+    All,
+    Favorites,
+    Deleted,
+    Album(u32),
+    Folder(usize),
+}
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Act {
+    Place(Place),
+    Span(Span),
+    Search,
+    Clear,
+    Import,
+    AddFolder,
+    DropFolder(usize),
+    NewAlbum,
+    RenameAlbum,
+    DropAlbum,
+    /// Ein Foto in der Zeitleiste und der Kreis darauf
+    Tile(u32),
+    Pick(u32),
+    Thumb,
+    // Mit den gewählten Fotos
+    Like,
+    ToAlbum,
+    FromAlbum,
+    Delete,
+    Restore,
+    Unpick,
+    // Im geöffneten Foto
+    Back,
+    Previous,
+    Next,
+    Picture,
+    Zoom,
+    Edit,
+    Original,
+    SaveCopy,
+    Turn,
+    Slider(usize),
+    Crop(usize),
+    Reset,
+    Cancel,
+    Done,
+    // In einem Dialog
+    Card,
+    Name,
+    Album(u32),
+    No,
+    Yes,
+}
+/// Was das Programm erledigen soll
+#[derive(Clone, PartialEq, Debug)]
+pub enum Job {
+    Save,
+    Scan,
+    Import,
+    AddFolder,
+    Throw(Vec<u32>),
+    Restore(Vec<u32>),
+    Destroy(Vec<u32>),
+    /// Das Bild holen, so groß wie das Fenster oder mit jedem Punkt
+    Load(u32, bool),
+    /// Die bearbeitete Fassung als neue Datei daneben
+    SaveCopy(u32),
+}
+#[derive(Clone, PartialEq, Debug)]
+pub enum Ask {
+    Delete(Vec<u32>),
+    Destroy(Vec<u32>),
+    /// Album aussuchen oder neu anlegen
+    ToAlbum(Vec<u32>),
+    NewAlbum,
+    RenameAlbum(u32),
+    DropAlbum(u32),
+    DropFolder(usize),
+}
+pub struct Viewer {
+    pub id: u32,
+    /// Wie es aus der Datei kam, und ob das jeder Punkt davon ist
+    pub raw: Option<(Picture, bool)>,
+    /// Mit dem Rezept, so wie es zu sehen ist
+    pub shown: Option<Picture>,
+    pub failed: bool,
+    pub zoom: i32,
+    /// Um so viele Punkte ist das vergrößerte Bild verschoben.
+    pub pan: (i32, i32),
+    pub original: bool,
+    /// Der Entwurf beim Bearbeiten
+    pub draft: Option<Recipe>,
+}
+/// Ein fertig verkleinertes Bild für die Zeitleiste und wozu es passt
+pub struct Thumb {
+    pub picture: Picture,
+    pub changed: u64,
+    pub recipe: Recipe,
+}
+#[derive(Clone, Copy, PartialEq)]
+enum Drag {
+    Thumb(i32),
+    Slider(usize),
+    Crop(usize),
+    Pan(i32, i32),
+}
+pub struct State {
+    pub library: Library,
+    pub loose: Vec<Photo>,
+    pub now: Moment,
+    /// Breite und Höhe des Fensters
+    pub size: (i32, i32),
+    pub place: Place,
+    pub span: Span,
+    pub search: Field,
+    /// Wohin getippt wird: in die Suche. In einem Dialog immer in den Namen.
+    pub typing: bool,
+    pub name: Field,
+    pub chosen: BTreeSet<u32>,
+    /// Das Foto, auf dem die Tastatur steht
+    pub cursor: Option<u32>,
+    pub list: Vec<u32>,
+    pub rows: Vec<Row>,
+    counts: Vec<(Place, usize)>,
+    pub scroll: i32,
+    pub viewer: Option<Viewer>,
+    pub ask: Option<Ask>,
+    pub hot: Option<Act>,
+    pub focus: Option<Act>,
+    /// Der Fokus ist nur zu sehen, wenn jemand die Tastatur benutzt.
+    pub keys: bool,
+    pub hits: Vec<Hit>,
+    pub jobs: Vec<Job>,
+    pub thumbs: BTreeMap<u32, Thumb>,
+    /// Es werden noch Ordner gelesen.
+    pub busy: bool,
+    /// Ordner, die gerade nicht da sind, zum Beispiel auf einem abgezogenen Stick
+    pub away: BTreeSet<usize>,
+    /// Bilder in Formaten, die „Fotos“ noch nicht zeigen kann
+    pub others: usize,
+    pub notice: String,
+    held: Option<Drag>,
+    pressed: Option<Act>,
+}
+/// Wohin gezeichnet wird
+pub struct Frame {
+    pub side: Rect,
+    pub head: Rect,
+    pub grid: Rect,
+    pub foot: Rect,
+}
+pub const EDGE: i32 = 16;
+/// Breite der Infospalte neben einem geöffneten Foto
+pub const SIDE: i32 = 300;
+
+impl State {
+    pub fn new(library: Library, now: Moment) -> Self {
+        let mut library = library;
+        library.settle();
+        let mut state = State { library, loose: Vec::new(), now, size: (1080, 720), place: Place::All, span: Span::Days, search: Field::default(), typing: false, name: Field::default(),
+            chosen: BTreeSet::new(), cursor: None, list: Vec::new(), rows: Vec::new(), counts: Vec::new(), scroll: 0, viewer: None, ask: None, hot: None, focus: None, keys: false, hits: Vec::new(),
+            jobs: Vec::new(), thumbs: BTreeMap::new(), busy: true, away: BTreeSet::new(), others: 0, notice: String::new(), held: None, pressed: None };
+        state.refresh();
+        state
+    }
+    pub fn frame(&self) -> Frame {
+        let (width, height) = self.size;
+        Frame { side: Rect::new(0, 0, 214, height), head: Rect::new(214, 0, width, 56), grid: Rect::new(214, 57, width, height - 34), foot: Rect::new(214, height - 34, width, height) }
+    }
+    pub fn photo(&self, id: u32) -> Option<&Photo> {
+        if id >= LOOSE { self.loose.get((id - LOOSE) as usize) } else { self.library.get(id) }
+    }
+    /// Gehört es gerade dazu? Fehlende Dateien sind nicht zu sehen, ihr Eintrag bleibt aber.
+    fn is_here(&self, photo: &Photo) -> bool {
+        photo.place == Where::Here && photo.home.is_some()
+    }
+    fn belongs(&self, photo: &Photo, place: Place) -> bool {
+        match place {
+            Place::Deleted => matches!(photo.place, Where::Bin(..)),
+            _ if !self.is_here(photo) => false,
+            Place::All => true,
+            Place::Favorites => photo.favorite,
+            Place::Album(id) => self.library.albums.iter().any(|album| album.id == id && album.photos.contains(&photo.id)),
+            Place::Folder(at) => photo.home == Some(at),
+        }
+    }
+    /// So viele Fotos stehen dort, Stand vom letzten `refresh`.
+    pub fn count(&self, place: Place) -> usize {
+        self.counts.iter().find(|count| count.0 == place).map_or(0, |count| count.1)
+    }
+    /// Jedes Wort der Suche muss passen: auf Name, Ordner, Album oder Datum.
+    fn matches(&self, photo: &Photo, words: &[String]) -> bool {
+        let path = ordner::names::text(&photo.path).to_lowercase();
+        words.iter().all(|word| path.contains(word.as_str()) || time::has_word(photo.taken, word) || photo.favorite && "favoriten".starts_with(word.as_str()) && word.len() > 3
+            || self.library.albums.iter().any(|album| album.photos.contains(&photo.id) && album.name.to_lowercase().contains(word.as_str())))
+    }
+    /// Stellt die Liste neu zusammen. Was im Bild steht, bleibt dabei an seiner Stelle, auch wenn darüber Fotos dazukommen.
+    pub fn refresh(&mut self) {
+        let anchor = self.rows.iter().find(|row| row.top + row.height > self.scroll && matches!(row.content, Content::Tiles(_))).and_then(|row| match &row.content {
+            Content::Tiles(tiles) => tiles.first().map(|tile| (tile.id, row.top - self.scroll)),
+            _ => None,
+        }).filter(|_| self.scroll > 0);
+        let places = [Place::All, Place::Favorites, Place::Deleted].into_iter().chain(self.library.albums.iter().map(|album| Place::Album(album.id))).chain((0..self.library.folders.len()).map(Place::Folder));
+        self.counts = places.map(|place| (place, self.library.photos.iter().filter(|photo| self.belongs(photo, place)).count())).collect();
+        let words: Vec<String> = self.search.text().to_lowercase().split_whitespace().map(Into::into).collect();
+        let when = |photo: &Photo| match photo.place { Where::Bin(_, when) if self.place == Place::Deleted => when, _ => photo.taken };
+        let mut found: Vec<&Photo> = self.library.photos.iter().filter(|photo| self.belongs(photo, self.place) && self.matches(photo, &words)).collect();
+        found.sort_by(|a, b| when(b).cmp(&when(a)).then_with(|| ordner::names::order(&a.path, &b.path)));
+        let all: Vec<_> = found.iter().map(|photo| (photo.id, when(photo), photo.shape())).collect();
+        self.list = all.iter().map(|photo| photo.0).collect();
+        let width = self.frame().grid.width() - 2 * EDGE;
+        self.rows = line::rows(&all, Some(self.span), width, self.now);
+        let known: BTreeSet<u32> = self.list.iter().copied().collect();
+        self.chosen.retain(|id| known.contains(id));
+        self.cursor = self.cursor.filter(|id| known.contains(id));
+        if let Some((id, away)) = anchor {
+            if let Some(row) = self.row_of(id) {
+                self.scroll = self.rows[row].top - away;
+            }
+        }
+        self.scroll_to(self.scroll);
+    }
+    fn row_of(&self, id: u32) -> Option<usize> {
+        self.rows.iter().position(|row| matches!(&row.content, Content::Tiles(tiles) if tiles.iter().any(|tile| tile.id == id)))
+    }
+    /// Höhe von allem in der Zeitleiste
+    pub fn length(&self) -> i32 {
+        self.rows.last().map_or(0, |row| row.top + row.height + EDGE)
+    }
+    fn scroll_to(&mut self, to: i32) {
+        self.scroll = to.min(self.length() - self.frame().grid.height()).max(0);
+    }
+    /// Der Rollbalken, wenn nicht alles hineinpasst
+    pub fn thumb(&self) -> Option<Rect> {
+        let (grid, length) = (self.frame().grid, self.length());
+        if length <= grid.height() {
+            return None;
+        }
+        let part = |value: i32| (i64::from(value) * i64::from(grid.height()) / i64::from(length)) as i32;
+        let height = part(grid.height()).max(36);
+        let top = i64::from(self.scroll) * i64::from(grid.height() - height) / i64::from(length - grid.height());
+        Some(Rect::sized(grid.right - 11, grid.top + top as i32, 8, height))
+    }
+    pub fn resize(&mut self, width: i32, height: i32) {
+        if self.size != (width, height) {
+            self.size = (width, height);
+            self.refresh();
+            if let Some(viewer) = &mut self.viewer {
+                viewer.pan = (0, 0);
+                let id = viewer.id;
+                self.jobs.push(Job::Load(id, false));
+            }
+        }
+    }
+
+    // Das geöffnete Foto
+    /// Wo das Bild liegen darf
+    pub fn stage(&self) -> Rect {
+        Rect::new(64, 24, self.size.0 - SIDE - 64, self.size.1 - 84)
+    }
+    pub fn open(&mut self, id: u32) {
+        self.viewer = Some(Viewer { id, raw: None, shown: None, failed: false, zoom: 100, pan: (0, 0), original: false, draft: None });
+        (self.cursor, self.typing, self.focus) = (Some(id), false, None);
+        self.jobs.push(Job::Load(id, false));
+    }
+    /// Das Bild ist da. `real` sind die Maße der Datei. Ohne Bild ließ sie sich nicht lesen.
+    pub fn loaded(&mut self, id: u32, picture: Option<Picture>, real: (u32, u32), full: bool) {
+        if let Some(photo) = self.library.get_mut(id).filter(|_| picture.is_some()) {
+            (photo.width, photo.height) = real;
+        }
+        if let Some(photo) = id.checked_sub(LOOSE).and_then(|at| self.loose.get_mut(at as usize)) {
+            (photo.width, photo.height) = real;
+        }
+        let Some(viewer) = self.viewer.as_mut().filter(|viewer| viewer.id == id) else { return };
+        match picture {
+            // Das große bleibt, wenn das kleine später kommt.
+            Some(_) if !full && matches!(viewer.raw, Some((_, true))) => {}
+            Some(picture) => (viewer.raw, viewer.failed) = (Some((picture, full)), false),
+            None => viewer.failed = viewer.raw.is_none(),
+        }
+        self.develop();
+    }
+    /// Wendet das Rezept auf das geöffnete Bild an.
+    fn develop(&mut self) {
+        let Some(id) = self.viewer.as_ref().map(|viewer| viewer.id) else { return };
+        let saved = self.photo(id).map_or(Recipe::default(), |photo| photo.recipe);
+        let viewer = self.viewer.as_mut().unwrap();
+        let recipe = if viewer.original { Recipe::default() } else { viewer.draft.unwrap_or(saved) };
+        viewer.shown = viewer.raw.as_ref().map(|raw| recipe.apply(&raw.0, viewer.draft.is_none()));
+    }
+    /// Wo das Bild gerade liegt, vergrößert auch über den Rand hinaus
+    pub fn picture_area(&self) -> Option<Rect> {
+        let viewer = self.viewer.as_ref()?;
+        let (shown, stage, photo) = (viewer.shown.as_ref()?, self.stage(), self.photo(viewer.id)?);
+        // Kleine Bilder bleiben klein.
+        let (wide, high) = (i64::from(shown.width.max(1)), i64::from(shown.height.max(1)));
+        let recipe = if viewer.original || viewer.draft.is_some() { Recipe { turns: viewer.draft.unwrap_or_default().turns, ..Recipe::default() } } else { photo.recipe };
+        let real = if photo.width > 0 { recipe.size(photo.width, photo.height) } else { (shown.width as u32, shown.height as u32) };
+        let width = i64::from(stage.width().max(1)).min(i64::from(stage.height().max(1)) * wide / high).min(i64::from(real.0)).max(1);
+        let width = width * i64::from(viewer.zoom) / 100;
+        let (width, height) = (width as i32, (width * high / wide).max(1) as i32);
+        Some(Rect::sized(stage.left + (stage.width() - width) / 2 + viewer.pan.0, stage.top + (stage.height() - height) / 2 + viewer.pan.1, width, height))
+    }
+    /// Vergrößert um die Stelle `at` herum.
+    fn zoom(&mut self, zoom: i32, at: (i32, i32)) {
+        let Some(old) = self.picture_area() else { return };
+        let viewer = self.viewer.as_mut().unwrap();
+        if viewer.draft.is_some() {
+            return;
+        }
+        let before = viewer.zoom;
+        viewer.zoom = zoom.clamp(100, MOST_ZOOM);
+        if viewer.zoom == before {
+            return;
+        }
+        let place = |from: i32, at: i32| (i64::from(at - from) * i64::from(viewer.zoom) / i64::from(before)) as i32;
+        let wanted = (at.0 - place(old.left, at.0), at.1 - place(old.top, at.1));
+        let (id, needs) = (viewer.id, !matches!(viewer.raw, Some((_, true))));
+        let new = self.picture_area().unwrap();
+        let viewer = self.viewer.as_mut().unwrap();
+        viewer.pan = (viewer.pan.0 + wanted.0 - new.left, viewer.pan.1 + wanted.1 - new.top);
+        self.keep_near();
+        if needs && !self.jobs.contains(&Job::Load(id, true)) {
+            self.jobs.push(Job::Load(id, true));
+        }
+    }
+    /// Das vergrößerte Bild lässt sich nicht aus dem Fenster schieben.
+    fn keep_near(&mut self) {
+        let (Some(area), stage) = (self.picture_area(), self.stage()) else { return };
+        let viewer = self.viewer.as_mut().unwrap();
+        let limit = |size: i32, room: i32| ((size - room) / 2).max(0);
+        let (x, y) = (limit(area.width(), stage.width()), limit(area.height(), stage.height()));
+        viewer.pan = (viewer.pan.0.clamp(-x, x), viewer.pan.1.clamp(-y, y));
+    }
+    fn step(&mut self, by: isize) {
+        let Some(viewer) = self.viewer.as_ref().filter(|viewer| viewer.draft.is_none()) else { return };
+        let ids: Vec<u32> = if viewer.id >= LOOSE { (LOOSE..LOOSE + self.loose.len() as u32).collect() } else { self.list.clone() };
+        let next = ids.iter().position(|&id| id == viewer.id).and_then(|at| ids.get(at.checked_add_signed(by)?));
+        if let Some(&id) = next {
+            self.open(id);
+        }
+    }
+    /// Gibt es davor oder danach noch eins?
+    pub fn has_step(&self, by: isize) -> bool {
+        let Some(viewer) = &self.viewer else { return false };
+        if viewer.id >= LOOSE {
+            return ((viewer.id - LOOSE) as usize).checked_add_signed(by).is_some_and(|at| at < self.loose.len());
+        }
+        self.list.iter().position(|&id| id == viewer.id).and_then(|at| at.checked_add_signed(by)).is_some_and(|at| at < self.list.len())
+    }
+    /// Zeigt das Rezept in diesem Augenblick, beim Ändern den Entwurf.
+    fn redraft(&mut self, work: impl FnOnce(&mut Recipe)) {
+        if let Some(draft) = self.viewer.as_mut().and_then(|viewer| viewer.draft.as_mut()) {
+            work(draft);
+            self.develop();
+        }
+    }
+
+    // Eingaben
+    fn at(&self, x: i32, y: i32) -> Option<Act> {
+        self.hits.iter().rev().find(|hit| hit.area.contains(x, y)).map(|hit| hit.act)
+    }
+    fn area(&self, act: Act) -> Option<Rect> {
+        self.hits.iter().rev().find(|hit| hit.act == act).map(|hit| hit.area)
+    }
+    /// Die Maus ist hier. Liefert, ob sich dadurch etwas ändert.
+    pub fn hover(&mut self, x: i32, y: i32) -> bool {
+        if self.held.is_some() {
+            self.drag(x, y);
+            return true;
+        }
+        let new = self.at(x, y);
+        core::mem::replace(&mut self.hot, new) != new
+    }
+    pub fn press(&mut self, x: i32, y: i32) {
+        (self.keys, self.pressed) = (false, self.at(x, y));
+        self.typing = self.pressed == Some(Act::Search) && self.ask.is_none();
+        self.held = match self.pressed {
+            Some(Act::Thumb) => self.thumb().map(|thumb| Drag::Thumb(if thumb.contains(thumb.left, y) { y - thumb.top } else { thumb.height() / 2 })),
+            Some(Act::Slider(at)) => Some(Drag::Slider(at)),
+            Some(Act::Crop(at)) => Some(Drag::Crop(at)),
+            Some(Act::Picture) => self.viewer.as_ref().filter(|viewer| viewer.zoom > 100).map(|viewer| Drag::Pan(x - viewer.pan.0, y - viewer.pan.1)),
+            _ => None,
+        };
+        if matches!(self.held, Some(Drag::Thumb(_) | Drag::Slider(_))) {
+            self.drag(x, y);
+        }
+    }
+    fn drag(&mut self, x: i32, y: i32) {
+        match self.held {
+            Some(Drag::Thumb(under)) => {
+                let (grid, Some(thumb)) = (self.frame().grid, self.thumb()) else { return };
+                let room = i64::from((grid.height() - thumb.height()).max(1));
+                self.scroll_to((i64::from(y - under - grid.top) * i64::from(self.length() - grid.height()) / room) as i32);
+            }
+            Some(Drag::Slider(at)) => {
+                let Some(area) = self.area(Act::Slider(at)) else { return };
+                let value = (200 * (x - area.left - 8) / (area.width() - 16).max(1) - 100).clamp(-100, 100);
+                // In der Mitte rastet er ein.
+                self.redraft(|draft| draft.tone[at] = if value.abs() < 4 { 0 } else { value as i8 });
+            }
+            Some(Drag::Crop(corner)) => {
+                let Some(area) = self.picture_area() else { return };
+                let to = |at: i32, from: i32, all: i32| (i64::from(at - from) * i64::from(FULL) / i64::from(all.max(1))).clamp(0, FULL.into()) as u16;
+                let (x, y) = (to(x, area.left, area.width()), to(y, area.top, area.height()));
+                self.redraft(|draft| {
+                    let [left, top, right, bottom] = &mut draft.crop;
+                    if corner % 2 == 0 { *left = x.min(*right - LEAST) } else { *right = x.max(*left + LEAST) }
+                    if corner < 2 { *top = y.min(*bottom - LEAST) } else { *bottom = y.max(*top + LEAST) }
+                });
+            }
+            Some(Drag::Pan(from_x, from_y)) => {
+                if let Some(viewer) = &mut self.viewer {
+                    viewer.pan = (x - from_x, y - from_y);
+                }
+                self.keep_near();
+            }
+            None => {}
+        }
+    }
+    /// Losgelassen. Es zählt nur, was auch gedrückt wurde.
+    pub fn release(&mut self, x: i32, y: i32, more: bool) {
+        let (held, pressed) = (self.held.take(), self.pressed.take());
+        if held.is_none() && pressed.is_some() && pressed == self.at(x, y) {
+            self.act(pressed.unwrap(), more);
+        }
+    }
+    /// Zweimal schnell geklickt
+    pub fn double(&mut self, x: i32, y: i32) {
+        if self.at(x, y) == Some(Act::Picture) {
+            let zoom = self.viewer.as_ref().map_or(100, |viewer| viewer.zoom);
+            self.zoom(if zoom > 100 { 100 } else { 250 }, (x, y));
+        } else {
+            self.press(x, y);
+        }
+    }
+    /// `steps` in Hundertzwanzigsteln einer Raste, nach oben positiv
+    pub fn wheel(&mut self, steps: i32, x: i32, y: i32) {
+        if self.ask.is_some() {
+        } else if let Some(viewer) = &self.viewer {
+            let zoom = viewer.zoom;
+            self.zoom(if steps > 0 { zoom * 5 / 4 } else { zoom * 4 / 5 }, (x, y));
+        } else {
+            self.scroll_to(self.scroll - steps); // 120 Punkte je Raste
+        }
+    }
+    pub fn letter(&mut self, c: char) {
+        if self.has_name() {
+            self.name.put(c);
+        } else if self.typing {
+            self.search.put(c);
+            self.searched();
+        }
+    }
+    fn searched(&mut self) {
+        self.scroll = 0;
+        self.refresh();
+    }
+    /// Wird gerade ein Name getippt?
+    pub fn has_name(&self) -> bool {
+        matches!(self.ask, Some(Ask::ToAlbum(_) | Ask::NewAlbum | Ask::RenameAlbum(_)))
+    }
+    pub fn is_typing(&self) -> bool {
+        self.has_name() || self.typing && self.ask.is_none() && self.viewer.is_none()
+    }
+    /// Eine Taste mit ihrer Nummer aus Windows. Liefert, ob sie etwas getan hat.
+    pub fn key(&mut self, key: u32, ctrl: bool, shift: bool) -> bool {
+        const TAB: u32 = 9;
+        const ENTER: u32 = 13;
+        const ESCAPE: u32 = 27;
+        const SPACE: u32 = 32;
+        if self.is_typing() {
+            let edit = match key { 37 => Some(Key::Left), 39 => Some(Key::Right), 36 => Some(Key::Home), 35 => Some(Key::End), 8 => Some(Key::Back), 46 => Some(Key::Delete), _ => None };
+            if let Some(edit) = edit {
+                if self.has_name() {
+                    self.name.press(edit);
+                } else {
+                    self.search.press(edit);
+                    if matches!(edit, Key::Back | Key::Delete) {
+                        self.searched();
+                    }
+                }
+                return true;
+            }
+        }
+        match key {
+            TAB => {
+                self.keys = true;
+                let stops: Vec<Act> = self.hits.iter().filter(|hit| hit.stop).map(|hit| hit.act).collect();
+                if stops.is_empty() {
+                    return false;
+                }
+                let at = self.focus.and_then(|focus| stops.iter().position(|&act| act == focus));
+                let next = match (at, shift) {
+                    (Some(at), false) => (at + 1) % stops.len(),
+                    (Some(at), true) => (at + stops.len() - 1) % stops.len(),
+                    (None, false) => 0,
+                    (None, true) => stops.len() - 1,
+                };
+                self.focus = Some(stops[next]);
+                self.typing = self.focus == Some(Act::Search);
+            }
+            ENTER if self.has_name() && !matches!(self.focus, Some(Act::No | Act::Album(_)) if self.keys) => self.act(Act::Yes, false),
+            ENTER | SPACE if self.keys && self.focus.is_some() && !(key == SPACE && self.is_typing()) => self.act(self.focus.unwrap(), false),
+            ESCAPE if self.ask.is_some() => self.act(Act::No, false),
+            _ if self.ask.is_some() => return false,
+            ESCAPE if self.viewer.as_ref().is_some_and(|viewer| viewer.draft.is_some()) => self.act(Act::Cancel, false),
+            ESCAPE if self.viewer.is_some() => self.act(Act::Back, false),
+            _ if self.viewer.is_some() => return self.viewer_key(key),
+            ESCAPE if self.typing || !self.search.is_empty() => {
+                self.typing = false;
+                self.act(Act::Clear, false);
+            }
+            ESCAPE => self.act(Act::Unpick, false),
+            70 if ctrl => (self.typing, self.focus) = (true, Some(Act::Search)),
+            65 if ctrl && !self.typing => self.chosen = self.list.iter().copied().collect(),
+            116 => self.jobs.push(Job::Scan),
+            _ if self.typing => return false,
+            46 if self.cursor.is_some() || !self.chosen.is_empty() => self.act(Act::Delete, false),
+            ENTER => {
+                if let Some(id) = self.cursor {
+                    self.open(id);
+                }
+            }
+            SPACE => {
+                if let Some(id) = self.cursor {
+                    self.act(Act::Pick(id), false);
+                }
+            }
+            33 => self.scroll_to(self.scroll - self.frame().grid.height()),
+            34 => self.scroll_to(self.scroll + self.frame().grid.height()),
+            36 => self.move_to(self.list.first().copied()),
+            35 => self.move_to(self.list.last().copied()),
+            37..=40 => self.arrow(key),
+            _ => return false,
+        }
+        true
+    }
+    fn viewer_key(&mut self, key: u32) -> bool {
+        let middle = { let stage = self.stage(); ((stage.left + stage.right) / 2, (stage.top + stage.bottom) / 2) };
+        let zoom = self.viewer.as_ref().map_or(100, |viewer| viewer.zoom);
+        let is_edited = self.viewer.as_ref().is_some_and(|viewer| viewer.draft.is_some());
+        match key {
+            37 | 33 => self.step(-1),
+            39 | 34 | 32 => self.step(1),
+            107 | 187 => self.zoom(zoom * 5 / 4, middle),
+            109 | 189 => self.zoom(zoom * 4 / 5, middle),
+            46 if !is_edited => self.act(Act::Delete, false),
+            70 if !is_edited => self.act(Act::Like, false),
+            82 => self.act(Act::Turn, false),
+            _ => return false,
+        }
+        true
+    }
+    fn move_to(&mut self, id: Option<u32>) {
+        let Some(row) = id.and_then(|id| self.row_of(id)) else { return };
+        (self.cursor, self.keys, self.focus) = (id, true, None);
+        let (top, height, room) = (self.rows[row].top, self.rows[row].height, self.frame().grid.height());
+        // Die Überschrift darüber soll mit zu sehen sein.
+        self.scroll_to(self.scroll.min(top - line::TITLE).max(top + height + EDGE - room));
+    }
+    fn arrow(&mut self, key: u32) {
+        let Some(id) = self.cursor else { return self.move_to(self.list.first().copied()) };
+        let Some(at) = self.list.iter().position(|&other| other == id) else { return };
+        if key == 37 || key == 39 {
+            return self.move_to(self.list.get(if key == 37 { at.wrapping_sub(1) } else { at + 1 }).copied());
+        }
+        let Some(row) = self.row_of(id) else { return };
+        let tiles = |row: &Row| if let Content::Tiles(tiles) = &row.content { Some(tiles.clone()) } else { None };
+        let middle = tiles(&self.rows[row]).and_then(|all| all.into_iter().find(|tile| tile.id == id)).map_or(0, |tile| tile.x + tile.width / 2);
+        let next = if key == 38 { self.rows[..row].iter().rev().find_map(tiles) } else { self.rows[row + 1..].iter().find_map(tiles) };
+        self.move_to(next.and_then(|all| all.into_iter().min_by_key(|tile| (tile.x + tile.width / 2 - middle).abs())).map(|tile| tile.id));
+    }
+    /// Womit die Knöpfe gerade arbeiten: das geöffnete Foto, die gewählten oder das unter der Tastatur
+    fn meant(&self) -> Vec<u32> {
+        match &self.viewer {
+            Some(viewer) => [viewer.id].into(),
+            None if self.chosen.is_empty() => self.cursor.into_iter().collect(),
+            None => self.list.iter().copied().filter(|id| self.chosen.contains(id)).collect(),
+        }
+    }
+    fn begin(&mut self, ask: Ask, name: &str) {
+        (self.name, self.focus) = (Field::new(name), Some(Act::No));
+        self.ask = Some(ask);
+    }
+    pub fn act(&mut self, act: Act, more: bool) {
+        self.notice.clear();
+        let in_library = self.viewer.as_ref().is_none_or(|viewer| viewer.id < LOOSE);
+        match act {
+            Act::Place(place) => {
+                (self.place, self.scroll, self.cursor) = (place, 0, None);
+                self.chosen.clear();
+                self.search = Field::default();
+                self.refresh();
+            }
+            Act::Span(span) => {
+                self.span = span;
+                self.refresh();
+            }
+            Act::Search => self.typing = true,
+            Act::Clear => {
+                self.search = Field::default();
+                self.searched();
+            }
+            Act::Import => self.jobs.push(Job::Import),
+            Act::AddFolder => self.jobs.push(Job::AddFolder),
+            Act::DropFolder(at) => self.begin(Ask::DropFolder(at), ""),
+            Act::NewAlbum => self.begin(Ask::NewAlbum, ""),
+            Act::RenameAlbum | Act::DropAlbum => {
+                let Place::Album(id) = self.place else { return };
+                let name = self.library.album(id).map_or(String::new(), |album| album.name.clone());
+                self.begin(if act == Act::DropAlbum { Ask::DropAlbum(id) } else { Ask::RenameAlbum(id) }, &name);
+            }
+            Act::Tile(id) if self.chosen.is_empty() && !more && self.place != Place::Deleted => self.open(id),
+            Act::Tile(id) | Act::Pick(id) => {
+                self.cursor = Some(id);
+                if !self.chosen.remove(&id) {
+                    self.chosen.insert(id);
+                }
+            }
+            Act::Unpick => self.chosen.clear(),
+            Act::Like if in_library && self.place != Place::Deleted => {
+                let ids = self.meant();
+                // Sind schon alle Favoriten, ist danach keins mehr eins.
+                let on = !ids.iter().all(|&id| self.library.get(id).is_some_and(|photo| photo.favorite));
+                for id in ids {
+                    if let Some(photo) = self.library.get_mut(id) {
+                        photo.favorite = on;
+                    }
+                }
+                self.jobs.push(Job::Save);
+                // Im geöffneten Foto bleibt die Reihenfolge, bis man zurückgeht.
+                if self.viewer.is_none() {
+                    self.refresh();
+                }
+            }
+            Act::ToAlbum if in_library && self.place != Place::Deleted && !self.meant().is_empty() => self.begin(Ask::ToAlbum(self.meant()), ""),
+            Act::FromAlbum => {
+                let (ids, Place::Album(id)) = (self.meant(), self.place) else { return };
+                if let Some(album) = self.library.album(id) {
+                    album.photos.retain(|photo| !ids.contains(photo));
+                }
+                self.jobs.push(Job::Save);
+                self.refresh();
+            }
+            Act::Delete if in_library && !self.meant().is_empty() => {
+                let ids = self.meant();
+                self.begin(if self.place == Place::Deleted { Ask::Destroy(ids) } else { Ask::Delete(ids) }, "");
+            }
+            Act::Restore => self.jobs.push(Job::Restore(self.meant())),
+            Act::Back => {
+                self.viewer = None;
+                self.loose.clear();
+                self.refresh();
+                if let Some(id) = self.cursor {
+                    let keys = self.keys;
+                    self.move_to(Some(id));
+                    self.keys = keys;
+                }
+            }
+            Act::Previous => self.step(-1),
+            Act::Next => self.step(1),
+            Act::Zoom => {
+                let (zoom, stage) = (self.viewer.as_ref().map_or(100, |viewer| viewer.zoom), self.stage());
+                self.zoom(if zoom >= 800 { 100 } else { zoom * 2 }, ((stage.left + stage.right) / 2, (stage.top + stage.bottom) / 2));
+            }
+            Act::Edit if in_library => {
+                let Some(viewer) = self.viewer.as_mut().filter(|viewer| viewer.raw.is_some()) else { return };
+                let recipe = self.library.get(viewer.id).map_or(Recipe::default(), |photo| photo.recipe);
+                (viewer.draft, viewer.original, viewer.zoom, viewer.pan) = (Some(recipe), false, 100, (0, 0));
+                self.develop();
+            }
+            Act::Original => {
+                if let Some(viewer) = &mut self.viewer {
+                    (viewer.original, viewer.zoom, viewer.pan) = (!viewer.original, 100, (0, 0));
+                }
+                self.develop();
+            }
+            Act::SaveCopy => {
+                if let Some(viewer) = &self.viewer {
+                    self.jobs.push(Job::SaveCopy(viewer.id));
+                }
+            }
+            Act::Turn if in_library => {
+                if self.viewer.as_ref().is_some_and(|viewer| viewer.draft.is_some()) {
+                    return self.redraft(Recipe::turn);
+                }
+                let Some(viewer) = &mut self.viewer else { return };
+                (viewer.original, viewer.zoom, viewer.pan) = (false, 100, (0, 0));
+                let id = viewer.id;
+                if let Some(photo) = self.library.get_mut(id) {
+                    photo.recipe.turn();
+                }
+                self.jobs.push(Job::Save);
+                self.develop();
+            }
+            Act::Reset => self.redraft(|draft| *draft = Recipe::default()),
+            Act::Cancel | Act::Done => {
+                let Some(viewer) = &mut self.viewer else { return };
+                let (id, draft) = (viewer.id, viewer.draft.take());
+                if let (Act::Done, Some(draft), Some(photo)) = (act, draft, self.library.get_mut(id)) {
+                    photo.recipe = draft;
+                    self.jobs.push(Job::Save);
+                }
+                self.develop();
+            }
+            Act::Album(id) => {
+                if let Some(Ask::ToAlbum(ids)) = self.ask.take() {
+                    self.put_into(id, ids);
+                }
+            }
+            Act::No => (self.ask, self.focus) = (None, None),
+            Act::Yes => self.agree(),
+            _ => {}
+        }
+    }
+    fn put_into(&mut self, id: u32, ids: Vec<u32>) {
+        let Some(album) = self.library.album(id) else { return };
+        let before = album.photos.len();
+        album.photos.extend(ids);
+        let new = album.photos.len() - before;
+        self.notice = format!("{} zu „{}“ hinzugefügt", amount(new), album.name);
+        self.chosen.clear();
+        self.focus = None;
+        self.jobs.push(Job::Save);
+        self.refresh();
+    }
+    fn agree(&mut self) {
+        let name = String::from(self.name.text().trim());
+        // Ohne Namen gibt es kein Album, der Dialog bleibt offen.
+        if self.has_name() && name.is_empty() {
+            return;
+        }
+        let Some(ask) = self.ask.take() else { return };
+        self.focus = None;
+        match ask {
+            Ask::Delete(ids) => self.jobs.push(Job::Throw(ids)),
+            Ask::Destroy(ids) => self.jobs.push(Job::Destroy(ids)),
+            Ask::ToAlbum(_) | Ask::NewAlbum => {
+                let known = self.library.albums.iter().find(|album| album.name.to_lowercase() == name.to_lowercase()).map(|album| album.id);
+                let id = known.unwrap_or_else(|| {
+                    let id = self.library.number();
+                    self.library.albums.push(Album { id, name, photos: BTreeSet::new() });
+                    self.library.albums.sort_by_key(|album| album.name.to_lowercase());
+                    id
+                });
+                if let Ask::ToAlbum(ids) = ask {
+                    return self.put_into(id, ids);
+                }
+                self.jobs.push(Job::Save);
+                self.act(Act::Place(Place::Album(id)), false);
+            }
+            Ask::RenameAlbum(id) => {
+                if let Some(album) = self.library.album(id) {
+                    album.name = name;
+                }
+                self.library.albums.sort_by_key(|album| album.name.to_lowercase());
+                self.jobs.push(Job::Save);
+            }
+            Ask::DropAlbum(id) => {
+                self.library.albums.retain(|album| album.id != id);
+                self.jobs.push(Job::Save);
+                self.act(Act::Place(Place::All), false);
+            }
+            Ask::DropFolder(at) if at > 0 && at < self.library.folders.len() => {
+                self.library.folders.remove(at);
+                self.library.settle();
+                self.away.clear();
+                self.jobs.extend([Job::Save, Job::Scan]);
+                self.act(Act::Place(Place::All), false);
+            }
+            Ask::DropFolder(_) => {}
+        }
+    }
+    /// Diese Fotos sind gelöscht oder wieder da. Ist eins davon geöffnet, kommt das nächste.
+    pub fn moved(&mut self) {
+        let old = self.viewer.as_ref().and_then(|viewer| self.list.iter().position(|&id| id == viewer.id));
+        self.chosen.clear();
+        self.refresh();
+        let Some(viewer) = self.viewer.as_ref().filter(|viewer| viewer.id < LOOSE) else { return };
+        // Ein Favorit, der keiner mehr ist, bleibt offen, bis man weitergeht.
+        if self.photo(viewer.id).is_some_and(|photo| photo.place == Where::Here) {
+            return;
+        }
+        match old.and_then(|at| self.list.get(at).or(self.list.last())).copied() {
+            Some(id) => self.open(id),
+            None => self.viewer = None,
+        }
+    }
+    /// Zeigt eine Datei, die von außen kam. Gehört sie zur Mediathek, öffnet sie sich dort, sonst zusammen mit den anderen im selben Ordner.
+    pub fn show_file(&mut self, path: &[u16], around: Vec<Seen>) {
+        self.ask = None;
+        let known = self.library.photos.iter().find(|photo| self.is_here(photo) && ordner::names::same(&photo.path, path)).map(|photo| photo.id);
+        if let Some(id) = known {
+            self.act(Act::Place(Place::All), false);
+            return self.open(id);
+        }
+        let mut around = around;
+        around.retain(|seen| head::kind(&seen.path) == Some(head::Kind::Shown));
+        around.sort_by(|a, b| ordner::names::order(&a.path, &b.path));
+        let Some(at) = around.iter().position(|seen| ordner::names::same(&seen.path, path)) else {
+            self.notice = format!("„{}“ kann Fotos nicht öffnen", ordner::names::text(ordner::names::name(path)));
+            return;
+        };
+        self.loose = (LOOSE..).zip(around).map(|(id, seen)| Photo { id, path: seen.path, size: seen.size, changed: seen.changed, taken: seen.local, ..Photo::default() }).collect();
+        self.open(LOOSE + at as u32);
+    }
+    /// Diese Bilder sind zu sehen, ihr Vorschaubild fehlt aber oder passt nicht mehr: Nummer, Breite, Höhe
+    pub fn wanted(&self) -> Vec<(u32, i32, i32)> {
+        let room = self.frame().grid.height();
+        if self.viewer.is_some() {
+            return Vec::new();
+        }
+        self.rows.iter().filter(|row| row.top + row.height > self.scroll && row.top < self.scroll + room).filter_map(|row| match &row.content {
+            Content::Tiles(tiles) => Some(tiles.iter().map(|tile| (tile.id, tile.width, row.height))),
+            Content::Title(..) => None,
+        }).flatten().filter(|&(id, width, height)| {
+            let Some(photo) = self.photo(id).filter(|photo| !photo.broken) else { return false };
+            self.thumbs.get(&id).is_none_or(|thumb| (thumb.picture.width, thumb.picture.height) != (width, height) || thumb.changed != photo.changed || thumb.recipe != photo.recipe)
+        }).collect()
+    }
+    /// Wirft Vorschaubilder weg, die gerade nicht zu sehen sind, sobald es viele werden.
+    pub fn tidy(&mut self) {
+        if self.thumbs.len() <= 400 {
+            return;
+        }
+        let room = self.frame().grid.height();
+        let near: BTreeSet<u32> = self.rows.iter().filter(|row| row.top + row.height > self.scroll - 2 * room && row.top < self.scroll + 3 * room)
+            .filter_map(|row| if let Content::Tiles(tiles) = &row.content { Some(tiles.iter().map(|tile| tile.id)) } else { None }).flatten().collect();
+        self.thumbs.retain(|id, _| near.contains(id));
+    }
+    /// Der Pfad für die fertige Fassung einer Bearbeitung: `Leuchtturm - bearbeitet.jpg`
+    pub fn copy_name(&self, id: u32, taken: impl FnMut(&[u16]) -> bool) -> Option<Path> {
+        use ordner::names::*;
+        let photo = self.photo(id)?;
+        let own = name(&photo.path);
+        let new = [&own[..ending(own, false)], &units(" - bearbeitet.jpg")].concat();
+        let folder = parent(&photo.path)?;
+        let mut taken = taken;
+        let mut full = |name: &[u16]| taken(&join(&folder, name));
+        let new = if full(&new) { free(&new, false, false, full)? } else { new };
+        Some(join(&folder, &new))
+    }
+}
+/// `1 Foto`, `1.234 Fotos`
+pub fn amount(count: usize) -> String {
+    if count == 1 { "1 Foto".into() } else { format!("{} Fotos", ordner::names::number(count as u64)) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::view;
+    use alloc::vec;
+    use grafik::{Surface, TextCache};
+    use ordner::names::units;
+
+    struct Window(State, Surface, TextCache);
+    impl Window {
+        /// 40 Fotos, jeden Tag eins, das älteste mit der kleinsten Nummer
+        fn new() -> Self {
+            let now = time::moment([2026, 12, 26, 12, 0, 0]).unwrap();
+            let mut library = Library::default();
+            library.add_folder(units(r"C:\Bilder"));
+            let seen = (0..40u64).map(|i| Seen { path: units(&format!(r"C:\Bilder\Bild {i:02}.jpg")), size: 100 + i, changed: i, local: now - (39 - i as i64) * time::DAY }).collect();
+            library.merge(&units(r"C:\Bilder"), seen, true);
+            let mut window = Window(State::new(library, now), Surface::new(1000, 700, 0).unwrap(), TextCache::new());
+            window.0.resize(1000, 700);
+            window.draw();
+            window
+        }
+        fn draw(&mut self) {
+            view::draw(&mut self.0, &mut self.1, &mut self.2);
+        }
+        fn click(&mut self, act: Act) {
+            self.draw();
+            let area = self.0.area(act).unwrap_or_else(|| panic!("{act:?} ist nicht zu sehen"));
+            let (x, y) = ((area.left + area.right) / 2, (area.top + area.bottom) / 2);
+            self.0.hover(x, y);
+            self.0.press(x, y);
+            self.0.release(x, y, false);
+            self.draw();
+        }
+        fn jobs(&mut self) -> Vec<Job> {
+            core::mem::take(&mut self.0.jobs)
+        }
+        fn load(&mut self, id: u32) {
+            self.0.loaded(id, Some(Picture { width: 400, height: 200, pixels: vec![0x808080; 80_000] }), (4000, 2000), false);
+            self.jobs();
+        }
+    }
+    #[test]
+    fn choosing_and_deleting() {
+        let mut window = Window::new();
+        let ids = window.0.list.clone();
+        assert!(ids[0] > ids[1] && window.0.count(Place::All) == 40);
+        window.0.act(Act::Pick(ids[0]), false);
+        window.click(Act::Tile(ids[1]));
+        assert!(window.0.viewer.is_none() && window.0.chosen.len() == 2);
+        window.click(Act::Delete);
+        // Der Dialog fragt erst, und Eingabe heißt dort nicht „Löschen“.
+        assert!(window.jobs().is_empty() && window.0.ask.is_some());
+        window.0.keys = true;
+        window.0.key(13, false, false);
+        assert!(window.jobs().is_empty() && window.0.ask.is_none());
+        window.click(Act::Delete);
+        window.click(Act::Yes);
+        assert_eq!(window.jobs(), [Job::Throw(vec![ids[0], ids[1]])]);
+        window.0.library.throw(ids[0], units("x"), window.0.now);
+        window.0.moved();
+        assert!(window.0.count(Place::Deleted) == 1 && window.0.list[0] == ids[1]);
+        window.click(Act::Place(Place::Deleted));
+        // Aus dem Papierkorb öffnet sich nichts, ein Klick wählt aus.
+        window.click(Act::Tile(ids[0]));
+        window.click(Act::Restore);
+        assert_eq!(window.jobs(), [Job::Restore(vec![ids[0]])]);
+    }
+    #[test]
+    fn dialog_hides_everything_behind() {
+        let mut window = Window::new();
+        window.click(Act::NewAlbum);
+        for (x, y) in [(5, 5), (400, 30), (700, 400), (995, 300)] {
+            assert!(matches!(window.0.at(x, y), Some(Act::Card | Act::Name | Act::No | Act::Yes)));
+        }
+        // Ohne Namen entsteht nichts.
+        window.click(Act::Yes);
+        assert!(window.0.library.albums.is_empty() && window.0.ask.is_some());
+        " Garten ".chars().for_each(|c| window.0.letter(c));
+        window.0.key(13, false, false);
+        assert!(window.0.library.albums[0].name == "Garten" && window.0.place == Place::Album(window.0.library.albums[0].id));
+        window.click(Act::Place(Place::All));
+        let id = window.0.list[3];
+        window.0.act(Act::Pick(id), false);
+        window.click(Act::ToAlbum);
+        "garten".chars().for_each(|c| window.0.letter(c));
+        window.click(Act::Yes);
+        // Denselben Namen gibt es schon, also kommt es dort hinein.
+        assert!(window.0.library.albums.len() == 1 && window.0.library.albums[0].photos == [id].into());
+        "garten".chars().for_each(|c| {
+            window.0.typing = true;
+            window.0.letter(c);
+        });
+        assert_eq!(window.0.list, [id]);
+    }
+    #[test]
+    fn editing_is_only_a_draft() {
+        let mut window = Window::new();
+        let id = window.0.list[1];
+        window.click(Act::Tile(id));
+        assert_eq!(window.jobs(), [Job::Load(id, false)]);
+        window.load(id);
+        window.click(Act::Edit);
+        let area = window.0.area(Act::Slider(0)).unwrap();
+        window.0.press(area.right - 8, area.top + 10);
+        window.0.hover(area.right + 500, area.top);
+        window.0.release(area.right + 500, area.top, false);
+        assert!(window.0.viewer.as_ref().unwrap().draft.unwrap().tone[0] == 100 && window.0.library.get(id).unwrap().recipe.is_plain());
+        window.0.key(27, false, false);
+        assert!(window.jobs().is_empty() && window.0.library.get(id).unwrap().recipe.is_plain());
+        window.click(Act::Edit);
+        window.click(Act::Turn);
+        // Eine Ecke bis über die andere hinaus: Es bleibt etwas übrig.
+        let corner = window.0.area(Act::Crop(0)).unwrap();
+        window.0.press(corner.left + 14, corner.top + 14);
+        window.0.hover(5000, 5000);
+        window.0.release(5000, 5000, false);
+        window.click(Act::Done);
+        let recipe = window.0.library.get(id).unwrap().recipe;
+        assert!(recipe.turns == 1 && recipe.checked().is_some() && recipe.crop[0] == FULL - LEAST && window.jobs() == [Job::Save]);
+    }
+    #[test]
+    fn walking_and_zooming() {
+        let mut window = Window::new();
+        let ids = window.0.list.clone();
+        window.0.open(ids[0]);
+        window.load(ids[0]);
+        assert!(!window.0.has_step(-1));
+        window.0.key(39, false, false);
+        window.0.key(37, false, false);
+        window.0.key(37, false, false);
+        assert!(window.0.viewer.as_ref().unwrap().id == ids[0]);
+        window.load(ids[0]);
+        // Die Stelle unter der Maus bleibt beim Vergrößern, wo sie ist.
+        let before = window.0.picture_area().unwrap();
+        let at = (before.left + before.width() / 4, before.top + before.height() / 2);
+        (0..6).for_each(|_| window.0.wheel(120, at.0, at.1));
+        let after = window.0.picture_area().unwrap();
+        assert!(after.width() > 3 * before.width() && ((at.0 - after.left) * 100 / after.width() - 25).abs() <= 1, "{before:?} {after:?}");
+        assert_eq!(window.jobs(), [Job::Load(ids[0], true)]);
+        (0..99).for_each(|_| window.0.wheel(120, at.0, at.1));
+        window.draw();
+        (0..99).for_each(|_| window.0.wheel(-120, at.0, at.1));
+        assert!(window.0.picture_area().unwrap() == before);
+        // Beim Löschen kommt das nächste.
+        window.0.library.throw(ids[0], units("x"), window.0.now);
+        window.0.moved();
+        assert!(window.0.viewer.as_ref().unwrap().id == ids[1]);
+        window.0.key(27, false, false);
+        assert!(window.0.viewer.is_none() && window.0.cursor == Some(ids[1]));
+    }
+    #[test]
+    fn scrolling() {
+        let mut window = Window::new();
+        window.0.wheel(1000, 0, 0);
+        assert!(window.0.scroll == 0);
+        window.0.key(35, false, false);
+        assert!(window.0.scroll == window.0.length() - window.0.frame().grid.height() && window.0.cursor == window.0.list.last().copied());
+        window.0.key(36, false, false);
+        assert!(window.0.scroll == 0);
+        (0..5).for_each(|_| assert!(window.0.key(40, false, false)));
+        (0..5).for_each(|_| assert!(window.0.key(38, false, false)));
+        assert!(window.0.cursor == window.0.list.first().copied());
+        // Kommt oben etwas dazu, bleibt das Bild stehen.
+        window.0.wheel(-600, 0, 0);
+        window.draw();
+        let first = |state: &State| state.wanted()[0].0;
+        let id = first(&window.0);
+        let new = Seen { path: units(r"C:\Bilder\neu.jpg"), size: 1, changed: 99, local: window.0.now };
+        window.0.library.merge(&units(r"C:\Bilder"), vec![new], false);
+        window.0.refresh();
+        assert!(first(&window.0) == id);
+    }
+    #[test]
+    fn files_from_outside() {
+        let mut window = Window::new();
+        window.0.show_file(&units(r"c:\bilder\bild 07.JPG"), vec![]);
+        assert!(window.0.viewer.as_ref().unwrap().id < LOOSE);
+        let seen = |name: &str| Seen { path: units(&format!(r"E:\{name}")), size: 1, changed: 1, local: 0 };
+        window.0.show_file(&units(r"E:\b.png"), vec![seen("c.jpg"), seen("b.png"), seen("a.jpg"), seen("d.heic")]);
+        window.jobs();
+        assert!(window.0.loose.len() == 3 && window.0.viewer.as_ref().unwrap().id == LOOSE + 1);
+        window.draw();
+        // Fremdes lässt sich nur ansehen.
+        for act in [Act::Delete, Act::Like, Act::Turn, Act::Edit, Act::ToAlbum] {
+            assert!(window.0.area(act).is_none());
+            window.0.act(act, false);
+        }
+        assert!(window.jobs().is_empty() && window.0.ask.is_none());
+        window.0.act(Act::Back, false);
+        window.0.show_file(&units(r"E:\weg.jpg"), vec![]);
+        assert!(window.0.viewer.is_none() && window.0.notice.contains("weg.jpg"));
+    }
+    #[test]
+    fn tab_reaches_every_button() {
+        let mut window = Window::new();
+        let stops = window.0.hits.iter().filter(|hit| hit.stop).count();
+        let mut seen = Vec::new();
+        for _ in 0..stops {
+            window.0.key(9, false, false);
+            window.draw();
+            seen.push(window.0.focus.unwrap());
+        }
+        assert!(seen.contains(&Act::Import) && seen.contains(&Act::Span(Span::Years)) && seen.contains(&Act::AddFolder) && seen.contains(&Act::Search));
+        // Winzig und leer darf es auch sein.
+        for (width, height) in [(1, 1), (300, 90), (820, 400)] {
+            window.0.resize(width, height);
+            window.1 = Surface::new(width, height, 0).unwrap();
+            window.draw();
+            window.0.act(Act::NewAlbum, false);
+            window.draw();
+            window.0.act(Act::No, false);
+        }
+    }
+    #[test]
+    fn copies_get_a_free_name() {
+        let window = Window::new();
+        let id = window.0.list[0];
+        let name = |taken: &[&str]| ordner::names::text(&window.0.copy_name(id, |path| taken.iter().any(|name| units(name) == path)).unwrap());
+        assert_eq!(name(&[]), r"C:\Bilder\Bild 39 - bearbeitet.jpg");
+        assert_eq!(name(&[r"C:\Bilder\Bild 39 - bearbeitet.jpg"]), r"C:\Bilder\Bild 39 - bearbeitet (2).jpg");
+    }
+}
