@@ -5,20 +5,29 @@ version = 4
 [[package]]
 name = "base"
 version = "0.1.0"
-source = "git+https://github.com/MinifyX/NyuKit?tag=v1#472974a85086acb64973eb366b6d490c05289d50"
+source = "git+https://github.com/MinifyX/NyuKit?rev=f970a1d89e10fd06550991ea77d8e0d95cc6b84b#f970a1d89e10fd06550991ea77d8e0d95cc6b84b"
 dependencies = [
  "nt",
 ]
 
 [[package]]
+name = "bilder"
+version = "0.1.0"
+source = "git+https://github.com/MinifyX/NyuKit?rev=f970a1d89e10fd06550991ea77d8e0d95cc6b84b#f970a1d89e10fd06550991ea77d8e0d95cc6b84b"
+dependencies = [
+ "grafik",
+ "ordner",
+]
+
+[[package]]
 name = "bridge"
 version = "0.1.0"
-source = "git+https://github.com/MinifyX/NyuKit?tag=v1#472974a85086acb64973eb366b6d490c05289d50"
+source = "git+https://github.com/MinifyX/NyuKit?rev=f970a1d89e10fd06550991ea77d8e0d95cc6b84b#f970a1d89e10fd06550991ea77d8e0d95cc6b84b"
 
 [[package]]
 name = "client"
 version = "0.1.0"
-source = "git+https://github.com/MinifyX/NyuKit?tag=v1#472974a85086acb64973eb366b6d490c05289d50"
+source = "git+https://github.com/MinifyX/NyuKit?rev=f970a1d89e10fd06550991ea77d8e0d95cc6b84b#f970a1d89e10fd06550991ea77d8e0d95cc6b84b"
 dependencies = [
  "base",
  "bridge",
@@ -30,6 +39,7 @@ name = "fotos"
 version = "0.1.0"
 dependencies = [
  "base",
+ "bilder",
  "bridge",
  "client",
  "grafik",
@@ -43,7 +53,7 @@ dependencies = [
 [[package]]
 name = "grafik"
 version = "0.1.0"
-source = "git+https://github.com/MinifyX/NyuKit?tag=v1#472974a85086acb64973eb366b6d490c05289d50"
+source = "git+https://github.com/MinifyX/NyuKit?rev=f970a1d89e10fd06550991ea77d8e0d95cc6b84b#f970a1d89e10fd06550991ea77d8e0d95cc6b84b"
 dependencies = [
  "nt",
 ]
@@ -51,7 +61,7 @@ dependencies = [
 [[package]]
 name = "gui"
 version = "0.1.0"
-source = "git+https://github.com/MinifyX/NyuKit?tag=v1#472974a85086acb64973eb366b6d490c05289d50"
+source = "git+https://github.com/MinifyX/NyuKit?rev=f970a1d89e10fd06550991ea77d8e0d95cc6b84b#f970a1d89e10fd06550991ea77d8e0d95cc6b84b"
 dependencies = [
  "bridge",
  "grafik",
@@ -59,27 +69,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "heifer-av1-dec"
+version = "1.10.0"
+
+[[package]]
 name = "mediathek"
 version = "0.1.0"
 dependencies = [
+ "bilder",
  "grafik",
+ "heifer-av1-dec",
  "ordner",
 ]
 
 [[package]]
 name = "nt"
 version = "0.1.0"
-source = "git+https://github.com/MinifyX/NyuKit?tag=v1#472974a85086acb64973eb366b6d490c05289d50"
+source = "git+https://github.com/MinifyX/NyuKit?rev=f970a1d89e10fd06550991ea77d8e0d95cc6b84b#f970a1d89e10fd06550991ea77d8e0d95cc6b84b"
 
 [[package]]
 name = "ordner"
 version = "0.1.0"
-source = "git+https://github.com/MinifyX/NyuKit?tag=v1#472974a85086acb64973eb366b6d490c05289d50"
+source = "git+https://github.com/MinifyX/NyuKit?rev=f970a1d89e10fd06550991ea77d8e0d95cc6b84b#f970a1d89e10fd06550991ea77d8e0d95cc6b84b"
 
 [[package]]
 name = "papierkorb"
 version = "0.1.0"
-source = "git+https://github.com/MinifyX/NyuKit?tag=v1#472974a85086acb64973eb366b6d490c05289d50"
+source = "git+https://github.com/MinifyX/NyuKit?rev=f970a1d89e10fd06550991ea77d8e0d95cc6b84b#f970a1d89e10fd06550991ea77d8e0d95cc6b84b"
 dependencies = [
  "base",
  "bridge",

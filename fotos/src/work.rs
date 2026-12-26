@@ -160,7 +160,14 @@ unsafe fn read_head(path: &[u16]) -> Option<Vec<u8>> {
     let mut size = 0;
     GetFileSizeEx(file, &mut size);
     let mut data = alloc::vec![0u8; size.min(head::MOST as u64) as usize];
-    let good = read_all(file, &mut data);
+    let mut good = read_all(file, &mut data);
+    if good && size > head::MOST as u64 && size <= head::MOST_WHOLE as u64 && head::needs_whole(&data) {
+        good = data.try_reserve_exact(size as usize - head::MOST).is_ok();
+        if good {
+            data.resize(size as usize, 0);
+            good = read_all(file, &mut data[head::MOST..]);
+        }
+    }
     CloseHandle(file);
     good.then_some(data)
 }

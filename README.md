@@ -1,6 +1,6 @@
 # NyuPhotos
 
-Eine App von [NyuOS](https://nyuos.de/), auch einzeln für Windows 10 und 11. Kostenlos, ohne Konto bei uns und ohne Tracking.
+Eine App von [NyuOS](https://nyuos.de/), auch einzeln für Windows 10 und 11. Kostenlos, ohne Konto bei uns und ohne Tracking. Öffnet JPEG, PNG, WebP, AVIF und TIFF.
 
 > **Noch ganz am Anfang.** Die Windows-Fassung ist kaum getestet.
 
@@ -20,7 +20,7 @@ cargo build --release -p fotos --target x86_64-pc-windows-msvc
 makensis -DFASSUNG=0.1.0 installer/setup.nsi
 ```
 
-Das Setup liegt danach in `ausgabe`. Der gemeinsame Unterbau kommt aus [NyuKit](https://github.com/MinifyX/NyuKit).
+Das Setup liegt danach in `ausgabe`. Der gemeinsame Unterbau kommt aus [NyuKit](https://github.com/MinifyX/NyuKit). AVIF entpackt [heifer-av1-dec](fremd/heifer-av1-dec/HERKUNFT.md), der einzige Quelltext aus fremder Hand.
 
 ## Mitmachen
 

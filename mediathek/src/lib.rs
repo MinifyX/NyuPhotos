@@ -5,6 +5,7 @@
 #![no_std]
 extern crate alloc;
 
+pub mod avif;
 pub mod color;
 pub mod field;
 pub mod head;
