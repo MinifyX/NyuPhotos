@@ -603,6 +603,11 @@ impl FrameHeader {
         };
         let frame_width =
             (upscaled_width * 8 + u32::from(superres_denom) / 2) / u32::from(superres_denom);
+        // NyuPhotos: superres never codes fewer than min(16, UpscaledWidth) columns. That clamp is
+        // missing above, so such a frame would decode to wrong pixels.
+        if frame_width < upscaled_width.min(16) {
+            return Err(Error::Unsupported("superres narrower than 16 pixels"));
+        }
         let mi_cols = 2 * frame_width.div_ceil(8);
         let mi_rows = 2 * frame_height.div_ceil(8);
         let (render_width, render_height) = match found_ref {
@@ -1508,6 +1513,27 @@ pub(crate) mod tests {
             (1, 1), // reduced_tx_set
         ]);
         fields
+    }
+
+    /// NyuPhotos: these frames would decode to wrong pixels.
+    #[test]
+    fn narrow_superres_is_refused() {
+        let refused = |width: u32, denom: u32| {
+            let mut fields = still_sequence_fields();
+            fields[6] = (width - 1, 16);
+            fields[11] = (1, 1); // enable_superres
+            let seq = SequenceHeader::parse(&pack(&fields)).unwrap();
+            let mut fields = STILL_START[..3].to_vec();
+            fields.extend([(1, 1), (denom - 9, 3), (0, 32)]); // use_superres, coded_denom
+            matches!(
+                FrameHeader::parse(&header_obu(&pack(&fields)), &seq),
+                Err(Error::Unsupported("superres narrower than 16 pixels"))
+            )
+        };
+        // Coded widths 15, 15, 8 and 5, all of which should be 16 or the full width.
+        assert!(refused(17, 9) && refused(30, 16) && refused(15, 16) && refused(10, 16));
+        // Coded widths 16, 16 and 50.
+        assert!(!refused(18, 9) && !refused(31, 16) && !refused(100, 16));
     }
 
     #[test]
