@@ -42,6 +42,21 @@ Dieses Crate kennt weder Fenster noch Dateien. Es bekommt Eingaben, Zeit und Bil
 
 Das Programm benutzt weder die Standardbibliothek von Rust noch die Laufzeitbibliothek von C. Es ruft Windows direkt auf. Es läuft nur einmal: Ein zweiter Start holt das offene Fenster nach vorn und reicht den Pfad weiter.
 
+### Vorschaubilder
+
+Vor jedem Zeichnen sagt `state.rs`, welche Vorschaubilder fehlen, das dringendste zuerst: was zu sehen ist, von oben nach unten, dann eine Seite darunter und eine darüber. Diese Liste ersetzt die vorige. Was schon vorbeigerollt ist, hält deshalb nichts mehr auf.
+
+In `work.rs` arbeiten zwei Gruppen von Threads daran:
+
+- Die einen holen Fertiges aus dem Ordner `Vorschau`. Das dauert je Bild nur wenige Millisekunden.
+- Die anderen lassen neue entstehen, jedes in einem eigenen Prozess. Ist für das Fenster nichts zu tun, füllt höchstens die Hälfte von ihnen den Vorrat für alle übrigen Fotos auf.
+
+Jede Gruppe hat so viele Threads, wie der Prozessor Kerne hat, mindestens 2 und höchstens 8. Zusammen entstehen nie Bilder mit mehr als 200 Millionen Punkten gleichzeitig, sonst reicht der Speicher nicht. Ein noch größeres Bild entsteht allein.
+
+Damit beim Rollen keine grauen Flächen aufblitzen, wartet das Zeichnen bis zu 50 Millisekunden auf Bilder, die schon im Vorrat liegen, beim Start bis zu 200. Auf neue wartet es nie. Kommen mehrere kurz nacheinander an, zeichnet das Fenster sie zusammen. Solange noch Maße gelesen werden, fehlen Fotos ohne bekannte Maße in der Zeitleiste, sonst würden die Reihen ständig umbrechen.
+
+JPEG entpackt der Prozess für Vorschaubilder gleich verkleinert (`jpeg::read_at_least` in NyuKit). Das braucht nur etwa ein Viertel der Zeit.
+
 ### Bilder in einem eigenen Prozess
 
 Bilder kommen von überall her und können kaputt oder böswillig sein. Deshalb wertet das Fenster fremde Bilddateien nie selbst aus, auch nicht ihre Maße und die Aufnahmezeit. Dafür startet die App sich noch einmal:

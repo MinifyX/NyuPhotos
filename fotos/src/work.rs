@@ -3,10 +3,10 @@
 //! Vorschaubilder, Importieren, Kopien.
 use crate::cell::{self, read_all, write_all, Error, Reader};
 use alloc::{boxed::Box, collections::{BTreeMap, BTreeSet}, format, string::String, vec::Vec};
-use client::{kernel32::*, last_error, Found, NO_HANDLE};
-use core::sync::atomic::{AtomicU32, Ordering::SeqCst};
+use client::{kernel32::*, last_error, Found, Mutex, NO_HANDLE};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering::SeqCst};
 use grafik::png::Picture;
-use mediathek::{head::{self, Head, Kind}, state::amount, store, time, Library, Look, Moment, Path, Photo, Recipe, Seen};
+use mediathek::{head::{self, Head, Kind}, state::{amount, long_side}, store, time, Library, Look, Moment, Path, Photo, Recipe, Seen};
 use ordner::names::{folded, free, join, name, units};
 use papierkorb::{ended, size_of};
 
@@ -14,7 +14,7 @@ use papierkorb::{ended, size_of};
 pub const SCANNED: u32 = 0x8001;
 /// Aufnahmedaten (`Vec<(u32, u64, Option<Head>)>`)
 pub const HEADS: u32 = 0x8002;
-/// Ein Vorschaubild (`Small`)
+/// Vorschaubilder sind fertig, siehe `collect`.
 pub const SMALL: u32 = 0x8003;
 /// Das geöffnete Foto (`Large`)
 pub const LARGE: u32 = 0x8004;
@@ -26,6 +26,10 @@ const LINK: u32 = 0x400;
 const QUIET: u32 = 6;
 /// Vorschaubilder auf Vorrat passen in dieses Quadrat.
 const SMALL_SIDE: u32 = 512;
+/// So viele Bilder entstehen höchstens gleichzeitig, auch wenn es mehr Prozessorkerne gibt: Jedes braucht Speicher.
+const MOST_WORKERS: usize = 8;
+/// So viele Punkte haben alle zusammen, die gerade entstehen. Ein noch größeres Bild entsteht allein.
+const MOST_POINTS: u64 = 200_000_000;
 
 #[bridge::import]
 #[link(name = "kernel32", kind = "raw-dylib")]
@@ -37,9 +41,20 @@ extern "system" {
     fn SystemTimeToTzSpecificLocalTime(zone: u64, from: *const [u16; 8], to: *mut [u16; 8]) -> i32;
     fn GetLocalTime(parts: *mut [u16; 8]);
     fn FlushFileBuffers(file: u64) -> i32;
+    fn GetSystemInfo(info: *mut SystemInfo);
+    fn CreateEventW(security: u64, manual: i32, set: i32, name: *const u16) -> u64;
+    fn SetEvent(event: u64) -> i32;
+    fn WaitForSingleObject(handle: u64, time: u32) -> u32;
 }
-/// Wie viele sichtbare Vorschaubilder gerade entstehen. Der Vorrat wartet solange.
-static BUSY: AtomicU32 = AtomicU32::new(0);
+/// SYSTEM_INFO
+#[repr(C)]
+#[derive(Default)]
+struct SystemInfo {
+    start: [u32; 2],
+    memory: [nt::Word; 3],
+    processors: u32,
+    rest: [u32; 3],
+}
 /// Steigt mit jedem Durchsehen. Ein älterer Vorrat hört dann auf.
 static TURN: AtomicU32 = AtomicU32::new(0);
 
@@ -184,11 +199,14 @@ pub unsafe fn read_head(path: &[u16]) -> Option<Vec<u8>> {
 }
 pub type Heads = Vec<(u32, u64, Option<Head>)>;
 /// Liest die Aufnahmedaten aller neuen Fotos und legt danach fehlende Vorschaubilder an.
-pub fn fill(window: u64, photos: Vec<Photo>, store: Path) {
+pub fn fill(window: u64, photos: Vec<Photo>) {
     let turn = TURN.fetch_add(1, SeqCst) + 1;
     spawn(move || unsafe {
         // THREAD_PRIORITY_BELOW_NORMAL: Das Fenster geht vor.
         SetThreadPriority(GetCurrentThread(), -1);
+        // Das neueste zuerst, so wie sie im Fenster stehen
+        let mut photos = photos;
+        photos.sort_by_key(|photo| core::cmp::Reverse(photo.taken));
         let new: Vec<&Photo> = photos.iter().filter(|photo| !photo.known).collect();
         let mut reader = Reader::default();
         for (at, part) in new.chunks(50).enumerate() {
@@ -212,20 +230,237 @@ pub fn fill(window: u64, photos: Vec<Photo>, store: Path) {
             }
         }
         drop(reader);
-        for photo in photos.iter().filter(|photo| !photo.broken) {
-            while BUSY.load(SeqCst) > 0 {
-                Sleep(50);
-            }
-            if TURN.load(SeqCst) != turn {
-                return;
-            }
-            if !has_small(&store, photo) {
-                let result = make(&store, photo);
-                let (real, broken) = (result.as_ref().ok().map(|one| one.1), matches!(result, Err(Error::Broken)));
-                send(window, SMALL, Small { id: photo.id, changed: photo.changed, recipe: photo.recipe, picture: None, real, broken, seen: false });
-            }
+        photos.retain(|photo| !photo.broken);
+        photos.reverse();
+        let mut desk = DESK.lock();
+        if TURN.load(SeqCst) == turn {
+            desk.stock = photos;
+            drop(desk);
+            staff();
         }
     });
+}
+
+/// Ein Vorschaubild, das das Fenster braucht, in genau dieser Größe
+pub struct Order {
+    pub photo: Photo,
+    pub width: i32,
+    pub height: i32,
+    /// Bis dahin ist dort nur eine graue Fläche zu sehen.
+    pub grey: bool,
+}
+/// Was an Vorschaubildern zu tun ist. Zwei Gruppen von Threads arbeiten daran: Die einen holen Fertiges aus dem Vorrat, das dauert nur
+/// wenige Millisekunden. Die anderen lassen neue entstehen. So muss Fertiges nie auf Neues warten.
+struct Desk {
+    window: u64,
+    store: Path,
+    /// Was das Fenster gerade braucht, das dringendste zuerst. Jedes Zeichnen ersetzt es, deshalb hält Vorbeigerolltes nichts auf.
+    plan: Vec<Order>,
+    /// Davon liegt nichts im Vorrat.
+    missing: BTreeSet<u32>,
+    /// Daran arbeitet gerade jemand.
+    active: BTreeSet<u32>,
+    /// Alle Fotos, für den Vorrat, das nächste zuletzt
+    stock: Vec<Photo>,
+    /// Wie viele Threads gerade nachsehen, neue entstehen lassen, und wie viele davon nur für den Vorrat
+    lookers: usize,
+    makers: usize,
+    stocking: usize,
+    /// So viele Punkte haben die, die gerade entstehen.
+    points: u64,
+    /// Fertig, aber noch nicht abgeholt
+    done: Vec<Small>,
+}
+static DESK: Mutex<Desk> = Mutex::new(Desk { window: 0, store: Vec::new(), plan: Vec::new(), missing: BTreeSet::new(), active: BTreeSet::new(), stock: Vec::new(), lookers: 0, makers: 0,
+    stocking: 0, points: 0, done: Vec::new() });
+/// Ereignis, das jedes fertige Vorschaubild meldet
+static ARRIVED: AtomicU64 = AtomicU64::new(0);
+static WORKERS: AtomicU32 = AtomicU32::new(2);
+
+fn points(photo: &Photo) -> u64 {
+    // Unbekannt zählt wie ein gewöhnliches Foto.
+    if photo.width == 0 { 12_000_000 } else { u64::from(photo.width) * u64::from(photo.height) }
+}
+impl Desk {
+    fn has_room(&self, photo: &Photo) -> bool {
+        self.points == 0 || self.points + points(photo) <= MOST_POINTS
+    }
+    fn next_look(&self) -> Option<Photo> {
+        self.plan.iter().map(|order| &order.photo).find(|photo| !self.missing.contains(&photo.id) && !self.active.contains(&photo.id)).cloned()
+    }
+    /// Das nächste neue und ob es nur für den Vorrat ist
+    fn next_make(&mut self, workers: usize) -> Option<(Photo, bool)> {
+        let open = self.plan.iter().map(|order| &order.photo).find(|photo| self.missing.contains(&photo.id) && !self.active.contains(&photo.id));
+        if let Some(photo) = open {
+            // Auch ein riesiges Bild kommt dran, sobald die anderen fertig sind.
+            return self.has_room(photo).then(|| (photo.clone(), false));
+        }
+        // Die Hälfte bleibt frei, falls gleich wieder etwas zu sehen sein soll.
+        if self.stocking >= (workers / 2).max(1) {
+            return None;
+        }
+        while let Some(photo) = self.stock.pop() {
+            if !self.active.contains(&photo.id) {
+                if self.has_room(&photo) {
+                    return Some((photo, true));
+                }
+                self.stock.push(photo);
+                break;
+            }
+        }
+        None
+    }
+}
+/// Einmal am Anfang
+pub unsafe fn prepare(window: u64, store: Path) {
+    let mut info = SystemInfo::default();
+    GetSystemInfo(&mut info);
+    WORKERS.store(info.processors.clamp(2, MOST_WORKERS as u32), SeqCst);
+    ARRIVED.store(CreateEventW(0, 0, 0, core::ptr::null()), SeqCst);
+    let mut desk = DESK.lock();
+    (desk.window, desk.store) = (window, store);
+}
+/// Das braucht das Fenster jetzt, und sonst nichts mehr.
+pub fn plan(orders: Vec<Order>) {
+    let mut desk = DESK.lock();
+    let mut orders = orders;
+    // Was schon bereitliegt, wird gleich abgeholt.
+    orders.retain(|order| !desk.done.iter().any(|small| small.id == order.photo.id));
+    desk.plan = orders;
+    drop(desk);
+    staff();
+}
+/// Holt ab, was fertig ist.
+pub fn collect() -> Vec<Small> {
+    core::mem::take(&mut DESK.lock().done)
+}
+/// Kommt für eine graue Fläche vielleicht gleich etwas aus dem Vorrat?
+pub fn is_looking() -> bool {
+    let desk = DESK.lock();
+    desk.plan.iter().any(|order| order.grey && !desk.missing.contains(&order.photo.id))
+}
+/// Wartet auf das nächste fertige Vorschaubild, höchstens so viele Millisekunden.
+pub unsafe fn wait(time: u32) {
+    WaitForSingleObject(ARRIVED.load(SeqCst), time);
+}
+/// Startet so viele Threads, wie es gerade Arbeit gibt.
+fn staff() {
+    let workers = WORKERS.load(SeqCst) as usize;
+    let (looks, makes) = {
+        let mut desk = DESK.lock();
+        let open = desk.plan.iter().filter(|order| !desk.active.contains(&order.photo.id));
+        let (missing, unknown): (Vec<_>, Vec<_>) = open.map(|order| order.photo.id).partition(|id| desk.missing.contains(id));
+        let looks = unknown.len().min(workers.saturating_sub(desk.lookers));
+        let stock = desk.stock.len().min((workers / 2).max(1).saturating_sub(desk.stocking));
+        let makes = (missing.len() + stock).min(workers.saturating_sub(desk.makers));
+        desk.lookers += looks;
+        desk.makers += makes;
+        (looks, makes)
+    };
+    for number in 0..looks + makes {
+        let is_look = number < looks;
+        let started = try_spawn(move || unsafe {
+            // THREAD_PRIORITY_BELOW_NORMAL: Das Fenster geht vor.
+            SetThreadPriority(GetCurrentThread(), -1);
+            if is_look { look() } else { produce(workers) }
+        });
+        if started.is_err() {
+            // Beim nächsten Zeichnen noch einmal
+            let mut desk = DESK.lock();
+            if is_look { desk.lookers -= 1 } else { desk.makers -= 1 }
+        }
+    }
+}
+/// Holt aus dem Vorrat, bis es nichts mehr nachzusehen gibt.
+unsafe fn look() {
+    loop {
+        let (photo, store, size) = {
+            let mut desk = DESK.lock();
+            let Some(photo) = desk.next_look() else {
+                desk.lookers -= 1;
+                return;
+            };
+            desk.active.insert(photo.id);
+            let size = desk.plan.iter().find(|order| order.photo.id == photo.id).map_or((0, 0), |order| (order.width, order.height));
+            (photo, desk.store.clone(), size)
+        };
+        match small(&store, &photo, size) {
+            Some(kept) => deliver(&photo, Ok(kept)),
+            None => {
+                let mut desk = DESK.lock();
+                desk.active.remove(&photo.id);
+                desk.missing.insert(photo.id);
+                drop(desk);
+                // Wer darauf gewartet hat, weiß jetzt, dass es länger dauert.
+                SetEvent(ARRIVED.load(SeqCst));
+                staff();
+            }
+        }
+    }
+}
+/// Lässt neue entstehen, erst für das Fenster, dann für den Vorrat.
+unsafe fn produce(workers: usize) {
+    loop {
+        let (photo, stocks, store) = {
+            let mut desk = DESK.lock();
+            let Some((photo, stocks)) = desk.next_make(workers) else {
+                desk.makers -= 1;
+                return;
+            };
+            desk.active.insert(photo.id);
+            desk.points += points(&photo);
+            desk.stocking += usize::from(stocks);
+            (photo, stocks, desk.store.clone())
+        };
+        let has = stocks && has_small(&store, &photo);
+        if !has {
+            if stocks {
+                DESK.lock().missing.insert(photo.id);
+            }
+            deliver(&photo, make(&store, &photo));
+        }
+        {
+            let mut desk = DESK.lock();
+            desk.active.remove(&photo.id);
+            desk.points -= points(&photo);
+            desk.stocking -= usize::from(stocks);
+        }
+        // Vielleicht ist jetzt Platz für mehrere oder für ein großes.
+        if !has {
+            staff();
+        }
+    }
+}
+/// Bringt ein Vorschaubild auf die Größe, die das Fenster jetzt braucht, und legt es bereit.
+unsafe fn deliver(photo: &Photo, result: Result<Kept, Error>) {
+    let order = {
+        let desk = DESK.lock();
+        desk.plan.iter().find(|order| order.photo.id == photo.id && order.photo.changed == photo.changed).map(|order| (order.width, order.height, order.photo.recipe))
+    };
+    let (real, broken) = (result.as_ref().ok().map(|kept| kept.1), matches!(result, Err(Error::Broken)));
+    let picture = match (&result, order) {
+        (Ok((picture, _)), Some((width, height, recipe))) => {
+            let ready = (!recipe.is_plain()).then(|| recipe.apply(picture, true));
+            Some(Picture { width, height, pixels: grafik::cover(ready.as_ref().unwrap_or(picture), width, height) })
+        }
+        _ => None,
+    };
+    let mut desk = DESK.lock();
+    desk.active.remove(&photo.id);
+    if result.is_ok() {
+        desk.missing.remove(&photo.id);
+    }
+    // Braucht das Fenster es inzwischen in anderer Größe, bleibt es im Plan und kommt gleich noch einmal aus dem Vorrat.
+    desk.plan.retain(|other| other.photo.id != photo.id || result.is_ok() && order != Some((other.width, other.height, other.photo.recipe)));
+    let first = desk.done.is_empty();
+    desk.done.push(Small { id: photo.id, changed: photo.changed, recipe: order.map_or(photo.recipe, |order| order.2), picture, real, broken, wanted: order.is_some() });
+    let window = desk.window;
+    drop(desk);
+    SetEvent(ARRIVED.load(SeqCst));
+    // Eine Nachricht genügt, bis alles abgeholt ist.
+    if first {
+        gui::PostMessageW(window, SMALL, 0, 0);
+    }
 }
 
 /// Kopf einer Datei im Vorrat: Zeit der Bilddatei, wahre Maße, Länge des JPEG dahinter
@@ -274,16 +509,13 @@ fn check_small(head: &[u8], changed: u64, size: u64) -> Option<(u32, u32)> {
     (head[..8] == changed.to_le_bytes() && u64::from(long(16)) + SMALL_HEAD as u64 == size).then(|| (long(8), long(12)))
 }
 type Kept = (Picture, (u32, u32));
-/// Holt das Vorschaubild aus dem Vorrat. Darin liegt nur, was dieses Programm selbst geschrieben hat.
-unsafe fn small(store: &[u16], photo: &Photo) -> Result<Kept, Error> {
-    let known = load(&small_name(store, photo.id), 4 << 20).filter(|data| data.len() > SMALL_HEAD).and_then(|data| {
-        let real = check_small(&data[..SMALL_HEAD], photo.changed, data.len() as u64)?;
-        Some((grafik::jpeg::read_up_to(&data[SMALL_HEAD..], SMALL_SIDE)?, real))
-    });
-    match known {
-        Some(known) => Ok(known),
-        None => make(store, photo),
-    }
+/// Holt das Vorschaubild aus dem Vorrat, groß genug für diese Fläche. Darin liegt nur, was dieses Programm selbst geschrieben hat.
+unsafe fn small(store: &[u16], photo: &Photo, (width, height): (i32, i32)) -> Option<Kept> {
+    let data = load(&small_name(store, photo.id), 4 << 20).filter(|data| data.len() > SMALL_HEAD)?;
+    let real = check_small(&data[..SMALL_HEAD], photo.changed, data.len() as u64)?;
+    // Ein Zuschnitt braucht mehr als das, was danach zu sehen ist.
+    let least = if photo.recipe.is_plain() { long_side(real, width, height) } else { SMALL_SIDE };
+    Some((grafik::jpeg::read_at_least(&data[SMALL_HEAD..], SMALL_SIDE, least)?.0, real))
 }
 unsafe fn make(store: &[u16], photo: &Photo) -> Result<Kept, Error> {
     let opened = cell::open(photo.file(), SMALL_SIDE)?;
@@ -306,25 +538,8 @@ pub struct Small {
     pub picture: Option<Picture>,
     pub real: Option<(u32, u32)>,
     pub broken: bool,
-    /// Es war im Fenster zu sehen, nicht nur für den Vorrat.
-    pub seen: bool,
-}
-/// Ein Bild für die Zeitleiste in genau dieser Größe
-pub fn ask_small(window: u64, photo: Photo, width: i32, height: i32, store: Path) {
-    BUSY.fetch_add(1, SeqCst);
-    spawn(move || unsafe {
-        let result = small(&store, &photo);
-        let broken = matches!(result, Err(Error::Broken));
-        let (picture, real) = match result {
-            Ok((picture, real)) => {
-                let ready = if photo.recipe.is_plain() { picture } else { photo.recipe.apply(&picture, true) };
-                (Some(Picture { width, height, pixels: grafik::cover(&ready, width, height) }), Some(real))
-            }
-            Err(_) => (None, None),
-        };
-        BUSY.fetch_sub(1, SeqCst);
-        send(window, SMALL, Small { id: photo.id, changed: photo.changed, recipe: photo.recipe, picture, real, broken, seen: true });
-    });
+    /// Das Fenster hat darum gebeten, es entstand nicht nur für den Vorrat.
+    pub wanted: bool,
 }
 pub struct Large {
     pub id: u32,

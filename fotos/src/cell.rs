@@ -421,8 +421,13 @@ unsafe fn unpack(file: u64, target: u64, side: u32) -> u32 {
     if !read_all(file, &mut data) {
         return 1;
     }
+    let mut real = None;
     let found = match () {
-        _ if jpeg::is_jpeg(&data) => jpeg::read_up_to(&data, MOST_SIDE),
+        // Kleiner entpackt es viel schneller. Die wahre Größe kommt dann extra.
+        _ if jpeg::is_jpeg(&data) => jpeg::read_at_least(&data, MOST_SIDE, if side == 0 { MOST_SIDE } else { side }).map(|(found, size)| {
+            real = Some(size);
+            found
+        }),
         _ if webp::is_webp(&data) => webp::read_up_to(&data, MOST_SIDE),
         _ if avif::is_avif(&data) => avif::read_up_to(&data, MOST_SIDE),
         _ if tiff::is_tiff(&data) => tiff::read_up_to(&data, MOST_SIDE),
@@ -431,10 +436,10 @@ unsafe fn unpack(file: u64, target: u64, side: u32) -> u32 {
     let Some(found) = found.filter(|found| found.width > 0 && found.height > 0) else { return 1 };
     let table = head::profile(&data).and_then(|profile| color::Table::new(&profile));
     drop(data);
-    let (wide, high, side) = (i64::from(found.width), i64::from(found.height), i64::from(side));
+    let real = real.unwrap_or((found.width as u32, found.height as u32));
+    let (wide, high, side) = (i64::from(real.0), i64::from(real.1), i64::from(side));
     let fit = |length: i64| if side == 0 { length } else { (length * side.min(wide.max(high)) / wide.max(high)).max(1) } as i32;
     let (width, height) = (fit(wide), fit(high));
-    let real = [found.width as u32, found.height as u32];
     let mut pixels = if (width, height) == (found.width, found.height) {
         let mut pixels = found.pixels;
         // Durchsichtiges wird weiß, wie beim Verkleinern.
@@ -446,7 +451,7 @@ unsafe fn unpack(file: u64, target: u64, side: u32) -> u32 {
     if let Some(table) = table {
         table.apply(&mut pixels);
     }
-    let head: Vec<u8> = [width as u32, height as u32, real[0], real[1]].into_iter().flat_map(u32::to_le_bytes).collect();
+    let head: Vec<u8> = [width as u32, height as u32, real.0, real.1].into_iter().flat_map(u32::to_le_bytes).collect();
     if !write_all(target, &head) {
         return 1;
     }

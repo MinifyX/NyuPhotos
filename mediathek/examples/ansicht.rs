@@ -42,7 +42,7 @@ fn main() {
     (state.busy, state.others) = (false, 3);
     let mut cache = TextCache::new();
     let mut shot = |state: &mut State, name: &str| {
-        for (id, width, height) in state.wanted() {
+        for Wish { id, width, height, .. } in state.wanted() {
             let photo = state.photo(id).unwrap().clone();
             let ready = photo.recipe.apply(picture(&photo), true);
             let thumb = Picture { width, height, pixels: grafik::cover(&ready, width, height) };
