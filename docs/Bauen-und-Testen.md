@@ -50,6 +50,24 @@ Unter Windows sind sie nicht vorgesehen, denn die Einstellungen für den Linker 
 
 `fotos` hat keine eigenen Tests. Was du dort änderst, probierst du unter Windows aus.
 
+## Abschottung prüfen
+
+Bilder entpackt ein [abgeschotteter Prozess](Aufbau.md#bilder-in-einem-eigenen-prozess). Ob er wirklich nichts darf, zeigt unter Windows ein eigener Prüfbau. Die fertige App enthält davon nichts.
+
+```sh
+cargo build --locked --release -p fotos --features pruefbau --target x86_64-pc-windows-msvc
+```
+
+Sein `fotos.exe` kennt drei weitere Aufrufe. Der Pfad zum `ORDNER` darf keine Leerzeichen enthalten:
+
+| Aufruf | Was er macht | Ergebnis |
+| --- | --- | --- |
+| `/pruefe-zelle ORDNER` | versucht im abgeschotteten Prozess zu lesen, zu schreiben, ins Netz zu gehen und andere Prozesse zu öffnen. Nach dem Umschalten muss alles „verboten“ sein. | `zelle.txt` im Ordner |
+| `/pruefe-koepfe ORDNER` | liest Maße und Aufnahmezeit aller Dateien | `koepfe.txt` daneben |
+| `/pruefe-bilder ORDNER` | entpackt alle Dateien, klein und in voller Größe | `bilder.txt` daneben |
+
+Für `/pruefe-zelle` legst du in den Ordner eine Datei `geheim.txt` und einen Unterordner `niedrig`. Mit `icacls niedrig /setintegritylevel (OI)(CI)L` darf ihn auch die niedrige Stufe beschreiben. Für `/pruefe-koepfe` stellt eine Datei, die mit `PRUEFE ABSTURZ`, `PRUEFE HAENGEN`, `PRUEFE ENDE` oder `PRUEFE LUEGE` beginnt, den Prozess auf die Probe. Fehlen dürfen danach nur ihre eigenen Angaben.
+
 ## Ansicht ohne Windows zeichnen
 
 Ein Beispiel zeichnet die Oberfläche in Bilddateien, ebenfalls unter Linux:

@@ -8,6 +8,8 @@
 extern crate alloc;
 
 mod cell;
+#[cfg(feature = "pruefbau")]
+mod probe;
 mod work;
 
 use alloc::{boxed::Box, collections::BTreeSet, format, string::String, vec::Vec};
@@ -503,10 +505,12 @@ unsafe extern "system" fn proc(window: u64, message: u32, first: u64, second: i6
         0x2a3 => (app.tracking, app.state.hot) = (false, None),
         work::SCANNED => app.scanned(window, take(second)),
         work::HEADS => {
-            for (id, changed, head) in take::<Heads>(second) {
+            // Was sich nicht lesen ließ, kommt beim nächsten Durchsehen wieder dran. Bis dahin ist nichts mehr zu tun.
+            let (heads, more) = take::<(Heads, bool)>(second);
+            for (id, changed, head) in heads {
                 app.state.library.learn(id, changed, head);
             }
-            app.state.busy = app.scanning || app.state.library.photos.iter().any(|photo| !photo.known && photo.place == Where::Here && photo.home.is_some());
+            app.state.busy = app.scanning || more;
             app.touch(window);
             app.state.refresh();
         }
@@ -617,10 +621,11 @@ unsafe fn open(wanted: &str) -> u32 {
 #[bridge::export]
 unsafe extern "system" fn start(_peb: u64) -> u32 {
     let line = rest_of_line();
-    let code = match line.strip_prefix("/entpacken ") {
-        Some(side) => cell::serve(side.trim().parse().unwrap_or(256)),
-        None => open(&line),
-    };
+    #[cfg(feature = "pruefbau")]
+    if let Some(code) = probe::run(&line) {
+        ExitProcess(code);
+    }
+    let code = cell::run(&line).unwrap_or_else(|| open(&line));
     // Threads, die noch rechnen, enden damit.
     ExitProcess(code)
 }

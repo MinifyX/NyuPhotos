@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Alles, was dauern kann, läuft in eigenen Threads und meldet sich mit einer Nachricht beim Fenster: Ordner durchsehen, Aufnahmedaten lesen,
 //! Vorschaubilder, Importieren, Kopien.
-use crate::cell::{self, read_all, write_all, Error};
+use crate::cell::{self, read_all, write_all, Error, Reader};
 use alloc::{boxed::Box, collections::{BTreeMap, BTreeSet}, format, string::String, vec::Vec};
 use client::{kernel32::*, last_error, Found, NO_HANDLE};
 use core::sync::atomic::{AtomicU32, Ordering::SeqCst};
@@ -44,6 +44,13 @@ static BUSY: AtomicU32 = AtomicU32::new(0);
 static TURN: AtomicU32 = AtomicU32::new(0);
 
 pub fn spawn(work: impl FnOnce() + 'static) {
+    // Ohne Thread dann eben hier, das Fenster steht solange.
+    if let Err(work) = try_spawn(work) {
+        work();
+    }
+}
+/// Gibt die Arbeit zurück, wenn es keinen Thread mehr gibt.
+pub fn try_spawn(work: impl FnOnce() + 'static) -> Result<(), Box<dyn FnOnce()>> {
     #[bridge::callback]
     unsafe extern "system" fn entry(argument: u64) -> u32 {
         Box::from_raw(argument as *mut Box<dyn FnOnce()>)();
@@ -54,10 +61,10 @@ pub fn spawn(work: impl FnOnce() + 'static) {
         let work = Box::into_raw(work);
         let thread = CreateThread(0, 0, entry as *const () as usize, work as u64, 0, 0);
         if thread == 0 {
-            Box::from_raw(work)(); // Dann eben hier, das Fenster steht solange.
-        } else {
-            CloseHandle(thread);
+            return Err(*Box::from_raw(work));
         }
+        CloseHandle(thread);
+        Ok(())
     }
 }
 /// Gibt dem Fenster ein Ergebnis. Ist es schon zu, verschwindet es.
@@ -155,7 +162,8 @@ pub fn scan(window: u64, library: &Library) {
         send(window, SCANNED, Scan { folders, left, others });
     });
 }
-unsafe fn read_head(path: &[u16]) -> Option<Vec<u8>> {
+/// Nur die Bytes. Was sie bedeuten, liest `cell::Reader`.
+pub unsafe fn read_head(path: &[u16]) -> Option<Vec<u8>> {
     let file = CreateFileW(ended(path).as_ptr(), 0x8000_0000, 7, 0, 3, 0, 0);
     if file == NO_HANDLE {
         return None;
@@ -182,14 +190,28 @@ pub fn fill(window: u64, photos: Vec<Photo>, store: Path) {
         // THREAD_PRIORITY_BELOW_NORMAL: Das Fenster geht vor.
         SetThreadPriority(GetCurrentThread(), -1);
         let new: Vec<&Photo> = photos.iter().filter(|photo| !photo.known).collect();
-        for part in new.chunks(50) {
-            // Was sich gerade nicht öffnen lässt, kommt beim nächsten Durchsehen wieder dran.
-            let heads: Heads = part.iter().filter_map(|photo| Some((photo.id, photo.changed, head::read(&read_head(&photo.path)?)))).collect();
+        let mut reader = Reader::default();
+        for (at, part) in new.chunks(50).enumerate() {
+            let (mut heads, mut good) = (Heads::new(), true);
+            for photo in part {
+                // Was sich gerade nicht öffnen lässt, kommt beim nächsten Durchsehen wieder dran.
+                let Some(data) = read_head(&photo.path) else { continue };
+                let Ok(head) = reader.read(&data) else {
+                    good = false;
+                    break;
+                };
+                heads.push((photo.id, photo.changed, head));
+            }
             if TURN.load(SeqCst) != turn {
                 return;
             }
-            send(window, HEADS, heads);
+            send(window, HEADS, (heads, good && 50 * (at + 1) < new.len()));
+            // Ohne abgeschotteten Prozess liest auch niemand die übrigen.
+            if !good {
+                break;
+            }
         }
+        drop(reader);
         for photo in photos.iter().filter(|photo| !photo.broken) {
             while BUSY.load(SeqCst) > 0 {
                 Sleep(50);
@@ -357,13 +379,13 @@ pub fn import(window: u64, from: Path, library: &Library) {
     library.photos.iter().filter(|photo| photo.place == mediathek::Where::Here).for_each(|photo| known.entry(photo.size).or_default().push(photo.path.clone()));
     spawn(move || unsafe {
         let found = walk(&from, true);
-        let (mut new, mut old, mut bad, mut folders) = (0, 0, 0, BTreeSet::new());
+        let (mut new, mut old, mut bad, mut folders, mut reader) = (0, 0, 0, BTreeSet::new(), Reader::default());
         for seen in &found.seen {
             if known.get(&seen.size).is_some_and(|all| all.iter().any(|path| same_file(path, &seen.path))) {
                 old += 1;
                 continue;
             }
-            let taken = read_head(&seen.path).and_then(|data| head::read(&data)).and_then(|head| head.taken).unwrap_or(seen.local);
+            let taken = read_head(&seen.path).and_then(|data| reader.read(&data).ok()?).and_then(|head| head.taken).unwrap_or(seen.local);
             let folder = join(&target, &units(&time::folder(taken)));
             if folders.insert(folded(&folder)) {
                 CreateDirectoryW(ended(&folder).as_ptr(), 0);

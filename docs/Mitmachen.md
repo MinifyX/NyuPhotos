@@ -28,7 +28,7 @@ Diese Dinge gelten im Code überall:
 - Die Originale bleiben unverändert. Eine Bearbeitung steht nur im Verzeichnis.
 - Überschrieben wird nie ein fremdes Bild. Gibt es einen Namen schon, bekommt die neue Datei einen anderen.
 - Eine fehlende Datei gilt nicht als gelöscht.
-- Fremde Bilder entpackt nur der eigene Prozess dafür, nie das Fenster.
+- Fremde Bilder wertet nur der abgeschottete Prozess dafür aus, nie das Fenster. Das gilt auch für Maße und Aufnahmezeit.
 - Was ohne Windows geht, gehört nach `mediathek` und bekommt dort einen Test.
 
 ## Schutz-Prüfung
