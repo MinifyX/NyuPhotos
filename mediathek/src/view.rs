@@ -10,7 +10,7 @@ const ROW: i32 = 34;
 /// Zeichnet alles neu und merkt sich, wo jetzt welcher Knopf liegt.
 pub fn draw(state: &mut State, surface: &mut Surface, cache: &mut TextCache) {
     let mut canvas = Canvas::new(surface);
-    let mut ui = Ui { canvas: &mut canvas, cache, hits: Vec::new(), hot: state.hot, focus: state.focus.filter(|_| state.keys) };
+    let mut ui = Ui { canvas: &mut canvas, cache, hits: Vec::new(), hot: state.hot, focus: state.focus.filter(|_| state.keys), stamps: Stamps::default() };
     if state.viewer.is_some() {
         viewer(state, &mut ui);
     } else {
@@ -221,7 +221,7 @@ fn grid(state: &State, ui: &mut Ui) {
                     }
                     None => {
                         canvas.rounded(&one, 6, ELEVATED);
-                        sign(&mut canvas, if photo.broken { WARNING } else { PICTURE }, (one.left + one.right) / 2 - 12, (one.top + one.bottom) / 2 - 12, 24, FAINT);
+                        ui.stamps.sign(&mut canvas, if photo.broken { WARNING } else { PICTURE }, (one.left + one.right) / 2 - 12, (one.top + one.bottom) / 2 - 12, 24, FAINT);
                         if photo.broken && one.width() > 110 {
                             canvas.text_within(ui.cache, &NORMAL, 12, one.left + 10, one.bottom - 24, one.width() - 20, &photo.name(), MUTED);
                         }
@@ -243,12 +243,12 @@ fn grid(state: &State, ui: &mut Ui) {
                 }
                 if let Some(far) = state.remote.get(tile.id) {
                     if let Some(place) = pill(&mut canvas, 24) {
-                        sign(&mut canvas, CLOUD, place.left + 5, place.top + 5, 14, 0xffffff);
+                        ui.stamps.sign(&mut canvas, CLOUD, place.left + 5, place.top + 5, 14, 0xffffff);
                     }
                     if let Some(ms) = far.video {
                         let text = if ms > 0 { connect::length(ms) } else { "Video".into() };
                         if let Some(place) = pill(&mut canvas, NORMAL.width(&text, 12) + 34) {
-                            sign(&mut canvas, FILM, place.left + 8, place.top + 5, 14, 0xffffff);
+                            ui.stamps.sign(&mut canvas, FILM, place.left + 8, place.top + 5, 14, 0xffffff);
                             canvas.text(ui.cache, &NORMAL, 12, place.left + 26, place.top + 4, &text, 0xffffff);
                         }
                     }

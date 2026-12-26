@@ -2,7 +2,7 @@
 //! Bausteine der Ansicht: Bilder mit runden Ecken, Knöpfe, Zeichen. Jeder Knopf merkt sich gleich, wo er liegt und was er tut.
 use crate::{field::Field, state::Act};
 use alloc::{format, string::String, vec::Vec};
-use grafik::{mix, png::Picture, sign::{sign, Stroke}, theme::*, Canvas, Color, Font, Path, Rect, TextCache, BOLD, NORMAL};
+use grafik::{mix, png::Picture, sign::{sign, Stroke}, theme::*, Canvas, Color, Font, Mask, Path, Rect, Surface, TextCache, BOLD, NORMAL};
 
 pub const HEART: &[Stroke] = &[Stroke::Curve([(100, 164), (14, 104), (28, 42), (68, 42)]), Stroke::Curve([(68, 42), (84, 42), (96, 54), (100, 66)]),
     Stroke::Curve([(100, 66), (104, 54), (116, 42), (132, 42)]), Stroke::Curve([(132, 42), (172, 42), (186, 104), (100, 164)])];
@@ -45,6 +45,26 @@ pub struct Ui<'a, 'b> {
     pub hot: Option<Act>,
     /// Nur, wenn mit der Tastatur bedient wird
     pub focus: Option<Act>,
+    pub stamps: Stamps,
+}
+/// Zeichen, die auf einem Bild oft vorkommen: Das erste wird gerechnet, die übrigen sind Kopien davon.
+#[derive(Default)]
+pub struct Stamps(Vec<(*const Stroke, i32, Mask)>);
+impl Stamps {
+    pub fn sign(&mut self, canvas: &mut Canvas, strokes: &[Stroke], left: i32, top: i32, size: i32, color: Color) {
+        let (scale, key) = (canvas.scale(), strokes.as_ptr());
+        let at = self.0.iter().position(|stamp| (stamp.0, stamp.1) == (key, size)).or_else(|| {
+            let mut surface = Surface::scaled(size, size, scale, 0)?;
+            sign(&mut Canvas::new(&mut surface), strokes, 0, 0, size, 0xff_ffff);
+            let side = scale.to(size);
+            let cover = (0..side).flat_map(|y| surface.read(y)).map(|&pixel| pixel as u8).collect();
+            self.0.push((key, size, Mask { bounds: Rect::sized(0, 0, side, side), cover }));
+            Some(self.0.len() - 1)
+        });
+        if let Some(at) = at {
+            canvas.mask(&self.0[at].2, scale.to(left), scale.to(top), color);
+        }
+    }
 }
 impl Ui<'_, '_> {
     pub fn hit(&mut self, area: Rect, act: Act) {
@@ -147,7 +167,7 @@ impl Ui<'_, '_> {
         if chosen || self.hot == Some(act) {
             self.canvas.rounded(&area, CONTROL_RADIUS, if chosen { HAIRLINE } else { ELEVATED });
         }
-        sign(self.canvas, mark, area.left + 10, area.top + (area.height() - 18) / 2, 18, INK);
+        self.stamps.sign(self.canvas, mark, area.left + 10, area.top + (area.height() - 18) / 2, 18, INK);
         let room = NORMAL.width(more, SMALL_SIZE);
         self.text(&NORMAL, TEXT_SIZE, &Rect { left: area.left + 38, right: area.right - 18 - room, ..area }, text, INK);
         self.right(&NORMAL, SMALL_SIZE, &Rect { right: area.right - 10, ..area }, more, MUTED);
