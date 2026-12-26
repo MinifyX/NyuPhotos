@@ -68,7 +68,7 @@ pub fn try_spawn(work: impl FnOnce() + 'static) -> Result<(), Box<dyn FnOnce()>>
     }
 }
 /// Gibt dem Fenster ein Ergebnis. Ist es schon zu, verschwindet es.
-unsafe fn send<T>(window: u64, message: u32, value: T) {
+pub unsafe fn send<T>(window: u64, message: u32, value: T) {
     let value = Box::into_raw(Box::new(value));
     if gui::PostMessageW(window, message, 0, value as i64) == 0 {
         drop(Box::from_raw(value));
@@ -233,7 +233,7 @@ const SMALL_HEAD: usize = 20;
 fn small_name(store: &[u16], id: u32) -> Path {
     join(&join(store, &units("Vorschau")), &units(&format!("{id:08x}.bild")))
 }
-unsafe fn load(path: &[u16], most: u64) -> Option<Vec<u8>> {
+pub unsafe fn load(path: &[u16], most: u64) -> Option<Vec<u8>> {
     let file = CreateFileW(ended(path).as_ptr(), 0x8000_0000, 7, 0, 3, 0, 0);
     if file == NO_HANDLE {
         return None;
@@ -247,7 +247,7 @@ unsafe fn load(path: &[u16], most: u64) -> Option<Vec<u8>> {
     data
 }
 /// Schreibt eine Datei ganz und wartet, bis sie wirklich auf dem Datenträger ist. `new` = es darf sie noch nicht geben.
-unsafe fn save(path: &[u16], data: &[u8], new: bool) -> bool {
+pub unsafe fn save(path: &[u16], data: &[u8], new: bool) -> bool {
     let file = CreateFileW(ended(path).as_ptr(), 0x4000_0000, 0, 0, if new { 1 } else { 2 }, 0x80, 0);
     if file == NO_HANDLE {
         return false;

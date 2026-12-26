@@ -8,8 +8,10 @@
 extern crate alloc;
 
 mod cell;
+mod net;
 #[cfg(feature = "pruefbau")]
 mod probe;
+mod secret;
 mod work;
 
 use alloc::{boxed::Box, collections::BTreeSet, format, string::String, vec::Vec};
