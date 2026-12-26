@@ -73,9 +73,11 @@ FunctionEnd
 Section
   Call Warten
   SetOutPath "$INSTDIR"
-  File "/oname=${DATEI}" "../target/x86_64-pc-windows-msvc/release/fotos.exe"
-  File "/oname=Lizenz.txt" "../LICENSE"
+  File "/oname=${DATEI}" "..\target\x86_64-pc-windows-msvc\release\fotos.exe"
+  File "/oname=Lizenz.txt" "..\LICENSE"
   File "OFL-*.txt"
+  ; Lizenztexte von fremdem Quelltext, den die App enthält
+  File /nonfatal "MIT-*.txt"
   WriteUninstaller "$INSTDIR\Entfernen.exe"
   CreateShortcut "$SMPROGRAMS\${NAME}.lnk" "$INSTDIR\${DATEI}"
   WriteRegStr HKCU "${SCHLUESSEL}" "DisplayName" "${NAME}"
@@ -98,6 +100,7 @@ Section "Uninstall"
   Delete "$INSTDIR\${DATEI}"
   Delete "$INSTDIR\Lizenz.txt"
   Delete "$INSTDIR\OFL-*.txt"
+  Delete "$INSTDIR\MIT-*.txt"
   Delete "$INSTDIR\Entfernen.exe"
   RMDir "$INSTDIR"
   Delete "$SMPROGRAMS\${NAME}.lnk"
