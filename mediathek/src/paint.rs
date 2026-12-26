@@ -205,6 +205,14 @@ pub fn heart(canvas: &mut Canvas, left: i32, top: i32, size: i32, color: Color) 
     path.close();
     canvas.path(path, color);
 }
+/// Der größte Ausschnitt aus der Mitte, der ohne Verzerren in `area` passt, für `picture`
+pub fn middle(canvas: &Canvas, picture: &Picture, area: &Rect) -> [i64; 4] {
+    let scale = canvas.scale();
+    let (wide, high) = (i64::from(scale.to(area.width()).max(1)), i64::from(scale.to(area.height()).max(1)));
+    let (width, height) = (i64::from(picture.width) * 256, i64::from(picture.height) * 256);
+    let (w, h) = (width.min(height * wide / high), height.min(width * high / wide));
+    [(width - w) / 2, (height - h) / 2, w, h]
+}
 /// Zeichnet `picture` in `area`, gestreckt und mit weichen Ecken. `part` ist der Ausschnitt daraus in 1/256 Punkt: Stelle, Breite, Höhe.
 pub fn picture(canvas: &mut Canvas, area: &Rect, radius: i32, picture: &Picture, part: [i64; 4]) {
     let scale = canvas.scale();

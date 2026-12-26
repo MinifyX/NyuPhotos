@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Was das Fenster gerade zeigt und was Maus und Tastatur daran ändern. Was nur das Betriebssystem kann, steht danach als Auftrag in `jobs`.
-use crate::{field::{Field, Key}, head, immich::{self, Address, Fail, Secret}, library::*, line::{self, Content, Row, Span}, paint::Hit, people, recipe::*, remote::*, time, Moment, Path, Recipe};
+use crate::{albums::{self, Shelf}, field::{Field, Key}, head, immich::{self, Address, Fail, Secret}, library::*, line::{self, Content, Row, Span}, paint::Hit, people, recipe::*, remote::*, time, view, Moment, Path, Recipe};
 use alloc::{collections::{BTreeMap, BTreeSet}, format, string::String, vec::Vec};
 use grafik::{png::Picture, Rect, Scale};
 
@@ -19,12 +19,16 @@ pub enum Place {
     /// Alles, was in der Zeitleiste von Immich steht
     Immich,
     People,
+    /// Die Übersicht aller Alben, von hier und von Immich
+    Albums,
     /// Ein Album oder eine Person von Immich
     Group(u32),
 }
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Act {
     Place(Place),
+    /// Ein Album auf der Seite „Alle Alben“. In der Seitenleiste steht es oft auch, und jeder Knopf braucht seinen eigenen Namen.
+    Shelf(Place),
     Span(Span),
     Search,
     Clear,
@@ -184,7 +188,11 @@ pub struct State {
     pub list: Vec<u32>,
     pub rows: Vec<Row>,
     counts: Vec<(Place, usize)>,
+    /// Was auf der Seite „Alle Alben“ steht, sonst leer
+    pub shelf: Vec<Shelf>,
     pub scroll: i32,
+    /// So weit ist die Liste der Alben im Dialog gerollt.
+    pub slide: i32,
     pub viewer: Option<Viewer>,
     pub ask: Option<Ask>,
     pub hot: Option<Act>,
@@ -237,7 +245,7 @@ impl State {
         let mut library = library;
         library.settle();
         let mut state = State { library, loose: Vec::new(), now, size: (1080, 720), scale: Scale::ONE, place: Place::All, span: Span::Days, search: Field::default(), typing: false, name: Field::default(),
-            chosen: BTreeSet::new(), cursor: None, list: Vec::new(), rows: Vec::new(), counts: Vec::new(), scroll: 0, viewer: None, ask: None, hot: None, focus: None, keys: false, hits: Vec::new(),
+            chosen: BTreeSet::new(), cursor: None, list: Vec::new(), rows: Vec::new(), counts: Vec::new(), shelf: Vec::new(), scroll: 0, slide: 0, viewer: None, ask: None, hot: None, focus: None, keys: false, hits: Vec::new(),
             jobs: Vec::new(), thumbs: BTreeMap::new(), busy: true, reading: false, away: BTreeSet::new(), others: 0, notice: String::new(), remote: Remote::default(), link: Link::None, server: String::new(),
             can_look: false, found: BTreeSet::new(), faces: BTreeMap::new(), address: Field::default(), secret: Field::default(), wrong: None, connecting: false, held: None, pressed: None };
         state.refresh();
@@ -276,9 +284,8 @@ impl State {
             _ if !self.is_here(photo) || self.reading && !photo.known => false,
             Place::All => true,
             Place::Favorites => self.is_liked(photo),
-            Place::Album(id) => self.library.albums.iter().any(|album| album.id == id && album.photos.contains(&photo.id)),
             Place::Folder(at) => photo.home == Some(at),
-            Place::Immich | Place::People | Place::Group(_) => false,
+            Place::Album(_) | Place::Albums | Place::Immich | Place::People | Place::Group(_) => false,
         }
     }
     /// Ein Herz hat es auch, wenn dasselbe Bild bei Immich eins hat.
@@ -286,15 +293,21 @@ impl State {
         photo.favorite || self.remote.mate(photo.id).is_some_and(|far| far.photo.favorite)
     }
     /// Was an diesem Ort steht. Dasselbe Bild steht nur einmal da, und zwar das von diesem PC.
-    fn there(&self, place: Place) -> Vec<&Photo> {
+    pub(crate) fn there(&self, place: Place) -> Vec<&Photo> {
         let twin = |far: &Far| far.twins.iter().find_map(|&id| self.library.get(id).filter(|photo| self.belongs(photo, Place::All)));
-        let group = if let Place::Group(id) = place { self.remote.group(id) } else { None };
         match place {
-            Place::People => Vec::new(),
+            Place::People | Place::Albums => Vec::new(),
+            Place::Album(id) => {
+                let ids = self.library.albums.iter().find(|album| album.id == id).into_iter().flat_map(|album| &album.photos);
+                ids.filter_map(|&id| self.library.get(id)).filter(|photo| self.belongs(photo, Place::All)).collect()
+            }
             Place::Immich | Place::Group(_) => {
                 let mut seen = BTreeSet::new();
-                let far = self.remote.photos.iter().filter(|far| if place == Place::Immich { far.shown } else { group.is_some_and(|group| group.members.contains(&far.photo.id)) });
-                far.map(|far| twin(far).unwrap_or(&far.photo)).filter(|photo| seen.insert(photo.id)).collect()
+                let far: Vec<&Far> = match place {
+                    Place::Group(id) => self.remote.group(id).into_iter().flat_map(|group| &group.members).filter_map(|&id| self.remote.get(id)).collect(),
+                    _ => self.remote.photos.iter().filter(|far| far.shown).collect(),
+                };
+                far.into_iter().map(|far| twin(far).unwrap_or(&far.photo)).filter(|photo| seen.insert(photo.id)).collect()
             }
             _ => {
                 let far = self.remote.photos.iter().filter(|far| far.shown && (place == Place::All || place == Place::Favorites && far.photo.favorite) && twin(far).is_none());
@@ -333,6 +346,8 @@ impl State {
         }).filter(|_| self.scroll > 0);
         let places = [Place::All, Place::Favorites, Place::Deleted, Place::Immich].into_iter().chain(self.library.albums.iter().map(|album| Place::Album(album.id))).chain((0..self.library.folders.len()).map(Place::Folder));
         self.counts = places.map(|place| (place, self.there(place).len())).chain(self.remote.groups.iter().map(|group| (Place::Group(group.id), group.members.len()))).collect();
+        self.counts.push((Place::Albums, self.library.albums.len() + self.remote.groups.iter().filter(|group| group.kind == Kind::Album).count()));
+        self.shelf = if self.place == Place::Albums { albums::list(self) } else { Vec::new() };
         let words = self.words();
         let when = |photo: &Photo| match photo.place { Where::Bin(_, when) if self.place == Place::Deleted => when, _ => photo.taken };
         let mut found = self.there(self.place);
@@ -360,20 +375,35 @@ impl State {
         if self.place == Place::People {
             return people::length(self);
         }
+        if self.place == Place::Albums {
+            return albums::length(self);
+        }
         self.rows.last().map_or(0, |row| row.top + row.height + EDGE)
     }
     fn scroll_to(&mut self, to: i32) {
         self.scroll = to.min(self.length() - self.frame().grid.height()).max(0);
     }
-    /// Der Rollbalken, wenn nicht alles hineinpasst
+    fn slide_to(&mut self, to: i32) {
+        self.slide = to.min(self.library.albums.len() as i32 * view::ROW - view::album_list(self).height()).max(0);
+    }
+    /// Was der Rollbalken bewegt: wo es liegt, wie lang es ist und wie weit es gerollt ist
+    fn track(&self) -> (Rect, i32, i32) {
+        if self.ask.is_some() {
+            return (view::album_list(self), self.library.albums.len() as i32 * view::ROW, self.slide);
+        }
+        (self.frame().grid, self.length(), self.scroll)
+    }
+    /// Der Rollbalken der Seite, wenn nicht alles hineinpasst
     pub fn thumb(&self) -> Option<Rect> {
-        let (grid, length) = (self.frame().grid, self.length());
+        Self::bar(self.frame().grid, self.length(), self.scroll)
+    }
+    pub fn bar(grid: Rect, length: i32, scroll: i32) -> Option<Rect> {
         if length <= grid.height() {
             return None;
         }
         let part = |value: i32| (i64::from(value) * i64::from(grid.height()) / i64::from(length)) as i32;
         let height = part(grid.height()).max(36);
-        let top = i64::from(self.scroll) * i64::from(grid.height() - height) / i64::from(length - grid.height());
+        let top = i64::from(scroll) * i64::from(grid.height() - height) / i64::from(length - grid.height());
         Some(Rect::sized(grid.right - 11, grid.top + top as i32, 8, height))
     }
     /// Größe des Fensters in Punkten des Bildschirms
@@ -526,7 +556,7 @@ impl State {
         (self.keys, self.pressed) = (false, self.at(x, y));
         self.typing = self.pressed == Some(Act::Search) && self.ask.is_none();
         self.held = match self.pressed {
-            Some(Act::Thumb) => self.thumb().map(|thumb| Drag::Thumb(if thumb.contains(thumb.left, y) { y - thumb.top } else { thumb.height() / 2 })),
+            Some(Act::Thumb) => { let (area, length, scroll) = self.track(); Self::bar(area, length, scroll) }.map(|thumb| Drag::Thumb(if thumb.contains(thumb.left, y) { y - thumb.top } else { thumb.height() / 2 })),
             Some(Act::Slider(at)) => Some(Drag::Slider(at)),
             Some(Act::Crop(at)) => Some(Drag::Crop(at)),
             Some(Act::Picture) => self.viewer.as_ref().filter(|viewer| viewer.zoom > 100).map(|viewer| Drag::Pan(x - viewer.pan.0, y - viewer.pan.1)),
@@ -539,9 +569,11 @@ impl State {
     fn drag(&mut self, x: i32, y: i32) {
         match self.held {
             Some(Drag::Thumb(under)) => {
-                let (grid, Some(thumb)) = (self.frame().grid, self.thumb()) else { return };
+                let (grid, length, scroll) = self.track();
+                let Some(thumb) = Self::bar(grid, length, scroll) else { return };
                 let room = i64::from((grid.height() - thumb.height()).max(1));
-                self.scroll_to((i64::from(y - under - grid.top) * i64::from(self.length() - grid.height()) / room) as i32);
+                let to = (i64::from(y - under - grid.top) * i64::from(length - grid.height()) / room) as i32;
+                if self.ask.is_some() { self.slide_to(to) } else { self.scroll_to(to) }
             }
             Some(Drag::Slider(at)) => {
                 let Some(area) = self.area(Act::Slider(at)) else { return };
@@ -587,6 +619,7 @@ impl State {
     /// `steps` in Hundertzwanzigsteln einer Raste, nach oben positiv
     pub fn wheel(&mut self, steps: i32, x: i32, y: i32) {
         if self.ask.is_some() {
+            self.slide_to(self.slide - steps);
         } else if let Some(viewer) = &self.viewer {
             let zoom = viewer.zoom;
             self.zoom(if steps > 0 { zoom * 5 / 4 } else { zoom * 4 / 5 }, (x, y));
@@ -602,6 +635,10 @@ impl State {
         let search = self.is_search();
         if let Some(field) = self.line() {
             all.into_iter().for_each(|c| field.put(c));
+            if self.has_name() {
+                // Wer tippt, meint danach mit Eingabe den Namen und nicht mehr das Album oder den Knopf von vorher.
+                self.focus = Some(Act::Name);
+            }
             if search {
                 self.searched();
             }
@@ -628,7 +665,7 @@ impl State {
         self.scroll = 0;
         self.found.clear();
         let text = self.search.text();
-        if self.can_look && text.trim().chars().count() > 2 {
+        if self.can_look && self.place != Place::Albums && text.trim().chars().count() > 2 {
             self.jobs.push(Job::Look(text));
         }
         self.refresh();
@@ -687,6 +724,7 @@ impl State {
             ENTER if self.has_name() && !matches!(self.focus, Some(Act::No | Act::Album(_)) if self.keys) => self.act(Act::Yes, false),
             ENTER | SPACE if self.keys && self.focus.is_some() && !(key == SPACE && self.is_typing()) => self.act(self.focus.unwrap(), false),
             ESCAPE if self.ask.is_some() => self.act(Act::No, false),
+            33 | 34 | 38 | 40 if matches!(self.ask, Some(Ask::ToAlbum(_))) => self.pick_album(key),
             _ if self.ask.is_some() => return false,
             ESCAPE if self.viewer.as_ref().is_some_and(|viewer| viewer.draft.is_some()) => self.act(Act::Cancel, false),
             ESCAPE if self.viewer.is_some() => self.act(Act::Back, false),
@@ -704,6 +742,8 @@ impl State {
                     self.jobs.push(Job::Sync);
                 }
             }
+            // Aus der Suche führt der Pfeil nach unten in das, was gefunden ist.
+            35..=40 if !self.shelf.is_empty() && (key == 40 || !self.typing) => self.browse(key),
             _ if self.typing => return false,
             46 if self.cursor.is_some() || !self.chosen.is_empty() => self.act(Act::Delete, false),
             ENTER => {
@@ -760,6 +800,39 @@ impl State {
         let next = if key == 38 { self.rows[..row].iter().rev().find_map(tiles) } else { self.rows[row + 1..].iter().find_map(tiles) };
         self.move_to(next.and_then(|all| all.into_iter().min_by_key(|tile| (tile.x + tile.width / 2 - middle).abs())).map(|tile| tile.id));
     }
+    /// Geht auf der Seite „Alle Alben“ zum nächsten.
+    fn browse(&mut self, key: u32) {
+        let (last, columns) = (self.shelf.len() - 1, albums::columns(self));
+        let old = self.shelf.iter().position(|one| self.focus == Some(Act::Shelf(one.place)));
+        let at = match (old, key) {
+            (_, 35) => last,
+            (None, _) | (_, 36) => 0,
+            (Some(at), 37) => at.saturating_sub(1),
+            (Some(at), 38) => at.checked_sub(columns).unwrap_or(at),
+            (Some(at), 39) => (at + 1).min(last),
+            // Ist die letzte Reihe kürzer, geht es dort an ihr Ende.
+            (Some(at), _) => if at / columns < last / columns { (at + columns).min(last) } else { at },
+        };
+        (self.focus, self.keys, self.typing) = (Some(Act::Shelf(self.shelf[at].place)), true, false);
+        let (cell, room) = (albums::cell(self, at), self.frame().grid.height());
+        self.scroll_to(self.scroll.max(cell.bottom + EDGE - room).min(cell.top - EDGE));
+    }
+    /// Geht im Dialog „Zu einem Album“ durch die Liste.
+    fn pick_album(&mut self, key: u32) {
+        let Some(last) = self.library.albums.len().checked_sub(1) else { return };
+        let (old, room) = (self.library.albums.iter().position(|album| self.focus == Some(Act::Album(album.id))), view::album_list(self).height());
+        let page = (room / view::ROW) as usize;
+        let at = match (old, key) {
+            (None, _) => (self.slide / view::ROW) as usize,
+            (Some(at), 33) => at.saturating_sub(page),
+            (Some(at), 34) => at + page,
+            (Some(at), 38) => at.saturating_sub(1),
+            (Some(at), _) => at + 1,
+        }.min(last);
+        (self.focus, self.keys) = (Some(Act::Album(self.library.albums[at].id)), true);
+        let top = at as i32 * view::ROW;
+        self.slide_to(self.slide.max(top + view::ROW - room).min(top));
+    }
     /// Womit die Knöpfe gerade arbeiten: das geöffnete Foto, die gewählten oder das unter der Tastatur
     fn meant(&self) -> Vec<u32> {
         match &self.viewer {
@@ -770,7 +843,7 @@ impl State {
     }
     fn begin(&mut self, ask: Ask, name: &str) {
         (self.name, self.focus) = (Field::new(name), Some(Act::No));
-        self.ask = Some(ask);
+        (self.ask, self.slide) = (Some(ask), 0);
     }
     pub fn act(&mut self, act: Act, more: bool) {
         self.notice.clear();
@@ -785,6 +858,10 @@ impl State {
                 if let Some(group) = self.shown_group().filter(|group| group.kind == Kind::Person) {
                     self.jobs.push(Job::Person(group.id));
                 }
+            }
+            Act::Shelf(place) => {
+                self.act(Act::Place(place), false);
+                self.focus = Some(Act::Place(place));
             }
             Act::Span(span) => {
                 self.span = span;
@@ -1120,17 +1197,22 @@ impl State {
         // Was am Rand halb zu sehen ist, kam schon dran.
         let below = self.between(to, to + room).filter(|(row, _)| row.top >= to);
         let above = self.between(from - room, from).filter(|(row, _)| row.top + row.height <= from).rev();
-        seen.chain(below.chain(above).map(|row| (row, false))).flat_map(|((row, tiles), seen)| tiles.iter().map(move |tile| (tile, row.height, seen))).filter_map(|(tile, height, seen)| {
-            let (width, height) = (self.scale.to(tile.width), self.scale.to(height));
-            let photo = self.photo(tile.id).filter(|photo| !photo.broken)?;
-            let old = self.thumbs.get(&tile.id);
+        let tiles = seen.chain(below.chain(above).map(|row| (row, false))).flat_map(|((row, tiles), seen)| tiles.iter().map(move |tile| (tile.id, tile.width, row.height, seen)));
+        // Ein Bild kann das neueste in mehreren Alben sein.
+        let mut known = BTreeSet::new();
+        let covers = [(from, to, true), (to, to + room, false), (from - room, from, false)].into_iter().flat_map(|(top, bottom, seen)| albums::covers(self, top, bottom).map(move |(id, side)| (id, side, side, seen)));
+        tiles.chain(covers.filter(|cover| known.insert(cover.0))).filter_map(|(id, width, height, seen)| {
+            let (width, height) = (self.scale.to(width), self.scale.to(height));
+            let photo = self.photo(id).filter(|photo| !photo.broken)?;
+            let old = self.thumbs.get(&id);
             let good = old.is_some_and(|thumb| (thumb.picture.width, thumb.picture.height) == (width, height) && thumb.changed == photo.changed && thumb.recipe == photo.recipe);
-            (!good).then_some(Wish { id: tile.id, width, height, grey: seen && old.is_none() })
+            (!good).then_some(Wish { id, width, height, grey: seen && old.is_none() })
         }).collect()
     }
-    /// Ist dieses Foto gerade in der Zeitleiste zu sehen?
+    /// Ist dieses Foto gerade zu sehen, in der Zeitleiste oder als Titelbild?
     pub fn is_seen(&self, id: u32) -> bool {
-        self.viewer.is_none() && self.between(self.scroll, self.scroll + self.frame().grid.height()).any(|(_, tiles)| tiles.iter().any(|tile| tile.id == id))
+        let (from, to) = (self.scroll, self.scroll + self.frame().grid.height());
+        self.viewer.is_none() && (self.between(from, to).any(|(_, tiles)| tiles.iter().any(|tile| tile.id == id)) || albums::covers(self, from, to).any(|cover| cover.0 == id))
     }
     /// Wirft Vorschaubilder weg, die gerade nicht zu sehen sind, sobald es viele werden.
     pub fn tidy(&mut self) {
@@ -1138,7 +1220,8 @@ impl State {
             return;
         }
         let room = self.frame().grid.height();
-        let near: BTreeSet<u32> = self.between(self.scroll - 2 * room, self.scroll + 3 * room).flat_map(|(_, tiles)| tiles).map(|tile| tile.id).collect();
+        let (from, to) = (self.scroll - 2 * room, self.scroll + 3 * room);
+        let near: BTreeSet<u32> = self.between(from, to).flat_map(|(_, tiles)| tiles).map(|tile| tile.id).chain(albums::covers(self, from, to).map(|cover| cover.0)).collect();
         self.thumbs.retain(|id, _| near.contains(id));
     }
     /// Der Pfad für die fertige Fassung einer Bearbeitung: `Leuchtturm - bearbeitet.jpg`
@@ -1166,7 +1249,6 @@ pub fn amount(count: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::view;
     use alloc::vec;
     use grafik::{Surface, TextCache};
     use ordner::names::units;
@@ -1275,6 +1357,146 @@ mod tests {
         window.0.remote_changed();
         window.jobs();
         window
+    }
+    /// Mit dem Album „Nordsee“ von Immich und so vielen von hier, jedes mit zwei Fotos
+    fn with_albums(count: usize) -> Window {
+        let mut window = with_immich();
+        let ids: Vec<u32> = window.0.library.photos.iter().map(|photo| photo.id).collect();
+        for i in 0..count {
+            let id = window.0.library.number();
+            window.0.library.albums.push(Album { id, name: format!("Album {i:03}"), photos: [ids[i % 40], ids[(i + 1) % 40]].into() });
+        }
+        window.0.refresh();
+        window
+    }
+    /// Legt die gewünschten Vorschaubilder hin, wie es das Fenster tut.
+    fn fill(window: &mut Window) -> Vec<Wish> {
+        let wanted = window.0.wanted();
+        for wish in &wanted {
+            let photo = window.0.photo(wish.id).unwrap();
+            let thumb = Thumb { picture: Picture { width: wish.width, height: wish.height, pixels: vec![0x808080; (wish.width * wish.height) as usize] }, changed: photo.changed, recipe: photo.recipe };
+            window.0.thumbs.insert(wish.id, thumb);
+        }
+        wanted
+    }
+    #[test]
+    fn all_albums() {
+        let mut window = with_albums(500);
+        window.click(Act::Place(Place::Albums));
+        assert!(window.0.shelf.len() == 501 && window.0.count(Place::Albums) == 501 && window.0.list.is_empty());
+        // Titelbild ist das neueste, das von Immich stammt aus seinem eigenen Album.
+        let photos = &window.0.library.photos;
+        assert_eq!((window.0.shelf[0].cover, window.0.shelf[0].count), (Some(photos[1].id), 2));
+        assert!(window.0.shelf[500].name == "Nordsee" && window.0.shelf[500].cover.is_some_and(|id| id >= FAR));
+        // Erst was zu sehen ist, jedes Bild nur einmal, und was da ist, wird nicht noch einmal verlangt.
+        let wanted = fill(&mut window);
+        let seen = wanted.iter().take_while(|wish| window.0.is_seen(wish.id)).count();
+        assert!(seen >= 8 && wanted[seen..].iter().all(|wish| !window.0.is_seen(wish.id)));
+        assert_eq!(wanted.iter().map(|wish| wish.id).collect::<BTreeSet<_>>().len(), wanted.len());
+        window.0.tidy();
+        assert!(window.0.wanted().is_empty());
+        window.draw();
+        // Ganz unten liegt das von Immich, weiter geht es nicht.
+        window.0.wheel(-1_000_000, 600, 400);
+        assert_eq!(window.0.scroll, window.0.length() - window.0.frame().grid.height());
+        let far = window.0.shelf[500].place;
+        window.click(Act::Shelf(far));
+        assert!(window.0.place == far && window.0.list.len() == 2 && window.0.shelf.is_empty());
+        // Das offene Album steht auch dann in der Seitenleiste, wenn es dort sonst keinen Platz hätte.
+        window.click(Act::Place(Place::Albums));
+        window.0.wheel(-20_000, 600, 400);
+        window.draw();
+        let Some(Act::Shelf(place)) = window.0.hits.iter().map(|hit| hit.act).find(|act| matches!(act, Act::Shelf(_))) else { panic!() };
+        window.click(Act::Shelf(place));
+        assert!(window.0.place == place && window.0.area(Act::Place(place)).is_some() && window.0.list.len() == 2);
+    }
+    #[test]
+    fn albums_by_keyboard() {
+        let mut window = with_albums(30);
+        window.click(Act::Place(Place::Albums));
+        let columns = albums::columns(&window.0);
+        let at = |window: &Window| window.0.shelf.iter().position(|one| window.0.focus == Some(Act::Shelf(one.place)));
+        for (key, to) in [(40, 0), (39, 1), (40, 1 + columns), (38, 1), (38, 1), (37, 0), (37, 0), (35, 30), (39, 30), (40, 30), (36, 0)] {
+            assert!(window.0.key(key, false, false));
+            assert_eq!(at(&window), Some(to), "Taste {key}");
+            window.draw();
+            let (area, grid) = (window.0.area(Act::Shelf(window.0.shelf[to].place)).unwrap(), window.0.frame().grid);
+            assert!(area.top >= grid.top && area.bottom <= grid.bottom && area.height() == albums::cell(&window.0, to).height());
+        }
+        // Mit Tab kommt man aus der Seitenleiste zu den Alben und wieder zurück, obwohl manche an beiden Orten stehen.
+        window.0.focus = None;
+        let mut passed = Vec::new();
+        for _ in 0..window.0.hits.iter().filter(|hit| hit.stop).count() {
+            window.0.key(9, false, false);
+            passed.push(window.0.focus.unwrap());
+            window.draw();
+        }
+        assert!(passed.contains(&Act::Shelf(window.0.shelf[0].place)) && passed.contains(&Act::Place(window.0.shelf[0].place)));
+        window.0.typing = false;
+        window.0.key(36, false, false);
+        window.0.key(13, false, false);
+        assert_eq!(window.0.place, Place::Album(window.0.library.albums[0].id));
+    }
+    #[test]
+    fn searching_albums() {
+        let mut window = with_albums(30);
+        window.0.can_look = true;
+        window.click(Act::Place(Place::Albums));
+        window.click(Act::Search);
+        window.0.letters("NORD".chars());
+        assert!(window.0.shelf.len() == 1 && window.0.shelf[0].name == "Nordsee");
+        // Namen von Alben kennt die App selbst, dafür geht nichts an den Server.
+        assert!(window.jobs().is_empty());
+        window.draw();
+        window.0.key(40, false, false);
+        window.0.key(13, false, false);
+        assert!(matches!(window.0.place, Place::Group(_)) && window.0.search.is_empty());
+        window.click(Act::Place(Place::Albums));
+        window.click(Act::Search);
+        window.0.letters("gibt es nicht".chars());
+        window.draw();
+        assert!(window.0.shelf.is_empty() && window.0.length() == 0);
+    }
+    #[test]
+    fn choosing_one_of_many_albums() {
+        let mut window = with_albums(500);
+        let (photo, last) = (window.0.library.photos[20].id, window.0.library.albums[499].id);
+        let begin = |window: &mut Window| {
+            window.0.act(Act::Pick(photo), false);
+            window.click(Act::ToAlbum);
+            assert!(window.0.area(Act::Album(last)).is_none());
+        };
+        let has = |window: &Window, at: usize| window.0.library.albums[at].photos.contains(&photo);
+        // Mit dem Rad. Die Zeitleiste dahinter bleibt stehen.
+        begin(&mut window);
+        window.0.wheel(-1_000_000, 500, 300);
+        assert_eq!(window.0.scroll, 0);
+        window.click(Act::Album(last));
+        assert!(has(&window, 499) && window.0.ask.is_none());
+        // Mit den Pfeilen, und jedes Mal fängt die Liste oben an.
+        begin(&mut window);
+        for key in [40, 40, 34, 38] {
+            window.0.key(key, false, false);
+            window.draw();
+            assert!(window.0.area(window.0.focus.unwrap()).is_some());
+        }
+        assert_eq!(window.0.focus, Some(Act::Album(window.0.library.albums[8].id)));
+        window.0.key(13, false, false);
+        assert!(has(&window, 8) && window.0.ask.is_none());
+        // Wer danach tippt, meint den Namen.
+        begin(&mut window);
+        window.0.key(40, false, false);
+        window.0.letters("Neu".chars());
+        window.0.key(13, false, false);
+        assert!(window.0.library.albums.iter().any(|album| album.name == "Neu" && album.photos.contains(&photo)) && !has(&window, 0));
+        // Am Balken gezogen
+        begin(&mut window);
+        let bar = window.0.area(Act::Thumb).unwrap();
+        window.0.press(bar.right - 3, bar.top + 2);
+        window.0.hover(bar.right - 3, 690);
+        window.0.release(bar.right - 3, 690, false);
+        window.draw();
+        assert!(window.0.ask.is_some() && window.0.area(Act::Album(window.0.library.albums.last().unwrap().id)).is_some());
     }
     #[test]
     fn connecting() {

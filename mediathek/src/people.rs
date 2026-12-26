@@ -47,10 +47,8 @@ pub fn draw(state: &State, ui: &mut Ui) {
         let face = Rect::sized(one.left + (one.width() - FACE) / 2, one.top + 8, FACE, FACE);
         match state.faces.get(&group.id) {
             Some(found) => {
-                // Das Gesicht steht in der Mitte, was übersteht, fällt weg.
-                let (width, height) = (i64::from(found.width) * 256, i64::from(found.height) * 256);
-                let side = width.min(height);
-                picture(&mut canvas, &face, FACE / 2, found, [(width - side) / 2, (height - side) / 2, side, side]);
+                let part = middle(&canvas, found, &face);
+                picture(&mut canvas, &face, FACE / 2, found, part);
             }
             None => {
                 canvas.pill(&face, HAIRLINE);

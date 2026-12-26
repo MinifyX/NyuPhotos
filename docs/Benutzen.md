@@ -2,7 +2,7 @@
 
 ## Das Fenster
 
-Links stehen „Alle Fotos“, „Favoriten“, „Zuletzt gelöscht“, deine Alben und deine Quellen. Mit Immich kommt „Personen“ dazu. In der Mitte liegt die Zeitleiste, das neueste Foto zuerst. Oben suchst du, wählst die Gliederung und importierst. Ganz unten stehen Meldungen und die Anzahl der Fotos.
+Links stehen „Alle Fotos“, „Favoriten“, „Zuletzt gelöscht“, deine Alben und deine Quellen. „Alle Alben“ zeigt jedes Album mit Titelbild und Anzahl, auch wenn links nicht für alle Platz ist. Mit Immich kommt „Personen“ dazu. In der Mitte liegt die Zeitleiste, das neueste Foto zuerst. Oben suchst du, wählst die Gliederung und importierst. Ganz unten stehen Meldungen und die Anzahl der Fotos.
 
 ## Zeitleiste
 
@@ -41,7 +41,7 @@ Hast du einen eigenen [Immich](https://immich.app/)-Server, zeigt die App auch d
 
 Fängt die Adresse mit `http://` an, ist die Verbindung nicht verschlüsselt. Die App warnt dich dann, bevor sie den Schlüssel abschickt. Traut Windows dem Zertifikat des Servers nicht, verbindet sie sich nicht. Bei einem selbst ausgestellten Zertifikat musst du dessen Aussteller erst in Windows als vertrauenswürdig eintragen.
 
-Danach stehen die Bilder zusammen mit deinen in „Alle Fotos“, sortiert nach der Aufnahmezeit. Unter „Quellen“ zeigt „Immich“ nur die vom Server, seine Alben stehen mit einer Wolke bei deinen.
+Danach stehen die Bilder zusammen mit deinen in „Alle Fotos“, sortiert nach der Aufnahmezeit. Unter „Quellen“ zeigt „Immich“ nur die vom Server, seine Alben stehen mit einer Wolke bei deinen, auch unter „Alle Alben“.
 
 - Ein Bild, das hier und dort liegt, steht nur einmal da. Die App erkennt es am Inhalt, nicht am Namen.
 - Die **Wolke** auf einem Bild heißt: Es liegt nur bei Immich.
@@ -63,13 +63,15 @@ Was schon in der Mediathek ist, bleibt aus. Die App vergleicht dafür den Inhalt
 
 ## Suchen
 
-Gesucht wird in Namen, Ordnern, Alben und im Datum, zum Beispiel „Dezember 2026“ oder „Samstag“. Mit „favoriten“ findest du deine Favoriten. Tippst du mehrere Wörter, müssen alle passen.
+Gesucht wird in Namen, Ordnern, Alben und im Datum, zum Beispiel „Dezember 2026“ oder „Samstag“. Mit „favoriten“ findest du deine Favoriten. Tippst du mehrere Wörter, müssen alle passen. Unter „Alle Alben“ sucht das Feld nur in den Namen der Alben.
 
 Bilder von Immich findest du auch über den Ort und die Namen der Personen. Dazu fragt die App Immich nach dem Inhalt, zum Beispiel „Hund am Strand“. Das klappt, wenn dort die intelligente Suche eingeschaltet ist. Dein Suchtext geht dafür nur an deinen eigenen Server.
 
 ## Auswählen, Favoriten und Alben
 
 Ein Klick öffnet ein Foto. Mit dem Kreis in der Ecke oder mit Strg und Klick wählst du es aus. Danach wählt jeder weitere Klick auch aus, bis du die Auswahl mit Esc aufhebst. Oben erscheinen „Favorit“, „Zum Album“ und „Löschen“, in einem Album auch „Aus Album“.
+
+„Zum Album“ zeigt deine Alben in einer Liste. Sind es mehr, als hineinpassen, rollst du mit dem Mausrad, dem Balken oder den Pfeiltasten. Tippst du einen neuen Namen ein, entsteht ein Album. Alben von Immich stehen nicht in der Liste, dort ändert die App nichts.
 
 Ein Foto kann in mehreren Alben liegen. Entfernst du ein Album, bleiben die Fotos darin in der Mediathek. Alben gibt es nur in der App, auf der Festplatte entstehen dafür keine Ordner.
 
@@ -109,6 +111,8 @@ In der Zeitleiste:
 | F5 | Ordner neu durchsehen |
 | Tab, Umschalt+Tab | zum nächsten oder vorigen Knopf |
 | Esc | Suche leeren, Auswahl aufheben, Dialog schließen |
+
+Unter „Alle Alben“ gehen die Pfeile, Pos1 und Ende durch die Alben, Eingabe öffnet eins. Aus dem Suchfeld kommst du mit Pfeil nach unten dorthin.
 
 Bei einem offenen Foto:
 

@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Zeichnet das ganze Fenster.
-use crate::{connect, head, library::Where, line::{Content, Span}, paint::*, people, recipe::FULL, remote::{Kind, FAR}, state::*, time};
+use crate::{albums, connect, head, library::Where, line::{Content, Span}, paint::*, people, recipe::FULL, remote::{Kind, FAR}, state::*, time};
 use alloc::{format, string::String, vec::Vec};
 use grafik::{sign::*, theme::*, Canvas, Rect, Surface, TextCache, BOLD, NORMAL};
 
 /// Eine Zeile der Seitenleiste
-const ROW: i32 = 34;
+pub const ROW: i32 = 34;
 
 /// Zeichnet alles neu und merkt sich, wo jetzt welcher Knopf liegt.
 pub fn draw(state: &mut State, surface: &mut Surface, cache: &mut TextCache) {
@@ -36,6 +36,7 @@ fn title(state: &State) -> String {
         Place::Folder(at) => folder_name(state, at),
         Place::Immich => "Immich".into(),
         Place::People => "Personen".into(),
+        Place::Albums => "Alle Alben".into(),
         Place::Group(id) => state.remote.group(id).map_or("Immich".into(), |group| people::name(group).into()),
     }
 }
@@ -68,7 +69,7 @@ fn side(state: &State, ui: &mut Ui) {
     label(ui, &mut y, "Alben");
     // Unten müssen die Quellen noch Platz haben.
     let folders = state.library.folders.len() as i32 + i32::from(state.link != Link::None);
-    let room = ((area.height() - y - 3 * ROW - 34 - folders.min(4) * 46) / ROW).max(1) as usize;
+    let room = ((area.height() - y - 4 * ROW - 34 - folders.min(4) * 46) / ROW).max(1) as usize;
     // Das offene Album ist immer dabei.
     let far = state.remote.groups.iter().filter(|group| group.kind == Kind::Album).map(|group| (CLOUD, &group.name, Place::Group(group.id)));
     let albums: Vec<(&[Stroke], &String, Place)> = state.library.albums.iter().map(|album| (ALBUM, &album.name, Place::Album(album.id))).chain(far).collect();
@@ -77,6 +78,7 @@ fn side(state: &State, ui: &mut Ui) {
     for &(mark, name, place) in albums.iter().skip(from).take(room) {
         ui.row(row(&mut y), mark, name, &number(place), state.place == place, Act::Place(place));
     }
+    ui.row(row(&mut y), ALBUM, "Alle Alben", &number(Place::Albums), state.place == Place::Albums, Act::Place(Place::Albums));
     ui.row(row(&mut y), PLUS, "Neues Album", "", false, Act::NewAlbum);
     label(ui, &mut y, "Quellen");
     let immich = (state.link != Link::None).then_some(IMMICH);
@@ -152,7 +154,7 @@ fn head(state: &State, ui: &mut Ui) {
     if let Place::Album(_) = state.place {
         ui.button(place(&mut right, Ui::wide("Entfernen", false)), None, "Entfernen", Look::Plain, Act::DropAlbum);
         ui.button(place(&mut right, Ui::wide("Umbenennen", false)), None, "Umbenennen", Look::Plain, Act::RenameAlbum);
-    } else if state.is_own() && state.place != Place::Deleted {
+    } else if state.is_own() && !matches!(state.place, Place::Deleted | Place::Albums) {
         ui.button(place(&mut right, Ui::wide("Importieren", true)), Some(PLUS), "Importieren", Look::Plain, Act::Import);
     }
     let name = title(state);
@@ -166,7 +168,7 @@ fn head(state: &State, ui: &mut Ui) {
         let field = ui.hits.last().unwrap().area;
         ui.hit(Rect { left: field.right - 34, ..field }, Act::Clear);
     }
-    if state.place == Place::People {
+    if matches!(state.place, Place::People | Place::Albums) {
         return ui.text(&BOLD, 17, &Rect { right: right - 4, ..line }, &name, INK);
     }
     let switch = place(&mut right, all);
@@ -190,12 +192,15 @@ fn grid(state: &State, ui: &mut Ui) {
     let area = state.frame().grid;
     ui.canvas.fill(&area, SURFACE);
     let is_people = state.place == Place::People && state.length() > 0;
-    if state.list.is_empty() && !is_people {
+    if state.list.is_empty() && !is_people && state.shelf.is_empty() {
         return empty(state, ui, &area);
     }
     let first = ui.hits.len();
     if is_people {
         people::draw(state, ui);
+    }
+    if !state.shelf.is_empty() {
+        albums::draw(state, ui);
     }
     let mut canvas = ui.canvas.clipped(&area);
     for row in state.rows.iter().filter(|row| row.top + row.height > state.scroll && row.top < state.scroll + area.height()) {
@@ -216,7 +221,8 @@ fn grid(state: &State, ui: &mut Ui) {
                 }
                 match state.thumbs.get(&tile.id) {
                     Some(thumb) => {
-                        let part = [0, 0, i64::from(thumb.picture.width) * 256, i64::from(thumb.picture.height) * 256];
+                        // Bis das passende da ist, kann es noch das quadratische von der Seite „Alle Alben“ sein.
+                        let part = middle(&canvas, &thumb.picture, &one);
                         picture(&mut canvas, &one, 6, &thumb.picture, part);
                     }
                     None => {
@@ -284,7 +290,9 @@ fn grid(state: &State, ui: &mut Ui) {
 }
 fn empty(state: &State, ui: &mut Ui, area: &Rect) {
     let (head, text) = if !state.search.is_empty() {
-        ("Nichts gefunden", if state.link == Link::None {
+        ("Nichts gefunden", if state.place == Place::Albums {
+            "Gesucht wird hier in den Namen der Alben."
+        } else if state.link == Link::None {
             "Gesucht wird in Namen, Ordnern, Alben und im Datum, zum Beispiel „Dezember 2026“."
         } else {
             "Gesucht wird in Namen, Ordnern, Alben, Personen, Orten und im Datum, zum Beispiel „Dezember 2026“."
@@ -296,6 +304,7 @@ fn empty(state: &State, ui: &mut Ui, area: &Rect) {
             Place::Favorites => ("Noch keine Favoriten", "Das Herz an einem Foto legt es hier ab."),
             _ if !state.is_own() && state.link == Link::Busy => ("Immich wird gelesen", "Beim ersten Mal dauert das bei vielen Bildern ein paar Minuten."),
             Place::Immich | Place::Group(_) | Place::People => ("Hier ist noch nichts", "Was bei Immich dazukommt, steht nach dem nächsten Abgleich hier."),
+            Place::Albums => ("Noch keine Alben", "„Neues Album“ in der Seitenleiste legt eins an."),
             Place::Album(_) => ("Das Album ist leer", "Fotos auswählen und auf „Zum Album“ klicken."),
             Place::Folder(at) if state.away.contains(&at) => ("Nicht angeschlossen", "Die Fotos sind wieder da, sobald der Datenträger angeschlossen ist."),
             _ => ("Noch keine Fotos", "Lege Bilder in den Ordner „Bilder“ oder hole sie mit „Importieren“ von einem Stick oder einer Kamera."),
@@ -327,7 +336,12 @@ fn foot(state: &State, ui: &mut Ui) {
     ui.canvas.fill(&area, CANVAS);
     ui.canvas.fill(&Rect { bottom: area.top + 1, ..area }, HAIRLINE);
     let line = Rect { left: area.left + EDGE, right: area.right - EDGE, ..area };
-    let mut count = if state.place == Place::People { match people::list(state).len() { 1 => "1 Person".into(), count => format!("{} Personen", ordner::names::number(count as u64)) } } else { amount(state.list.len()) };
+    let many = |count: usize, one: &str, more: &str| if count == 1 { one.into() } else { format!("{} {more}", ordner::names::number(count as u64)) };
+    let mut count = match state.place {
+        Place::People => many(people::list(state).len(), "1 Person", "Personen"),
+        Place::Albums => many(state.shelf.len(), "1 Album", "Alben"),
+        _ => amount(state.list.len()),
+    };
     if state.others > 0 && state.place == Place::All {
         count += &format!(", {} in Formaten, die Fotos noch nicht zeigt", ordner::names::number(state.others as u64));
     }
@@ -535,6 +549,12 @@ fn info(state: &State, ui: &mut Ui, area: Rect) {
         ui.lines(SMALL_SIZE, left, area.bottom - 60, width, &state.notice, MUTED);
     }
 }
+/// Wo im Dialog „Zu einem Album“ die Alben stehen. Es sind höchstens acht zu sehen, die übrigen durch Rollen.
+pub fn album_list(state: &State) -> Rect {
+    let (width, height) = state.size;
+    let list = state.library.albums.len().min(((height - 260) / ROW).clamp(1, 8) as usize) as i32 * ROW;
+    Rect::sized((width - 440) / 2 + 16, ((height - list - 180) / 2).max(8) + 58, 408, list)
+}
 fn dialog(state: &State, ask: &Ask, ui: &mut Ui) {
     let (width, height) = state.size;
     ui.canvas.blend(&Rect::new(0, 0, width, height), 0x000000, 90);
@@ -555,20 +575,28 @@ fn dialog(state: &State, ask: &Ask, ui: &mut Ui) {
         Ask::Source => return connect::source(state, ui),
         Ask::Immich => return connect::immich(state, ui),
     };
-    let albums: &[crate::Album] = if matches!(ask, Ask::ToAlbum(_)) { &state.library.albums } else { &[] };
-    let shown = albums.len().min(((height - 260) / ROW).clamp(1, 8) as usize);
-    let list = if shown > 0 { shown as i32 * ROW + 14 } else { 0 };
+    let area = album_list(state);
+    let list = if area.is_empty() || !matches!(ask, Ask::ToAlbum(_)) { 0 } else { area.height() + 14 };
     let field = if state.has_name() { 50 } else { 0 };
     let words = if text.is_empty() { 0 } else { 52 };
     let high = 24 + 34 + list + field + words + 58;
     let card = connect::card(state, ui, high, &head);
     let (left, inner) = (card.left + 24, card.width() - 48);
     let mut y = card.top + 58;
-    for album in &albums[..shown] {
-        ui.row(Rect::sized(left - 8, y, inner + 16, ROW - 2), ALBUM, &album.name, &ordner::names::number(state.count(Place::Album(album.id)) as u64), false, Act::Album(album.id));
-        y += ROW;
+    if list > 0 {
+        let (albums, shown) = (&state.library.albums, (area.height() / ROW) as usize);
+        let bar = State::bar(area, albums.len() as i32 * ROW, state.slide);
+        let wide = area.width() - if bar.is_some() { 16 } else { 0 };
+        let from = ((state.slide / ROW) as usize).min(albums.len() - shown);
+        for (row, album) in (0..).zip(&albums[from..from + shown]) {
+            ui.row(Rect::sized(area.left, area.top + row * ROW, wide, ROW - 2), ALBUM, &album.name, &ordner::names::number(state.count(Place::Album(album.id)) as u64), false, Act::Album(album.id));
+        }
+        if let Some(bar) = bar {
+            ui.canvas.pill(&bar, if ui.hot == Some(Act::Thumb) { CONTROL } else { BORDER });
+            ui.hits.push(Hit { area: Rect { left: area.right - 14, ..area }, act: Act::Thumb, stop: false });
+        }
+        y += list;
     }
-    y += if shown > 0 { 14 } else { 0 };
     if state.has_name() {
         ui.field(Rect::sized(left, y, inner, 36), None, "Name des Albums", &state.name, true, Act::Name);
     }
