@@ -20,6 +20,8 @@ Einen Ordner nimmst du mit dem Kreuz neben seinem Namen wieder heraus. Es ersche
 
 Ziehst du einen Stick ab, steht am Ordner „Nicht angeschlossen“. Seine Fotos kannst du dann nicht öffnen. Alben, Favoriten und Bearbeitungen merkt sich die App, bis der Stick unter demselben Laufwerksbuchstaben zurück ist.
 
+Auch ein Ordner im Netz geht, zum Beispiel `\\nas\fotos` oder ein verbundenes Laufwerk. Die App sieht ihn für sich durch, ein langsames NAS hält die Fotos auf deinem PC also nicht auf. Ist es aus, steht am Ordner „Nicht angeschlossen“, und nichts davon gilt als gelöscht. Löschen kann die App dort nichts, denn im Netz gibt es keinen Papierkorb. Schreiben tut sie nur, wenn du eine bearbeitete Kopie speicherst, die landet neben dem Original.
+
 Verschiebst du ein Foto innerhalb eines Ordners aus der Liste oder benennst es um, erkennt die App es wieder. Das klappt nicht, wenn sie es mit einem anderen verwechseln könnte. Verschiebst du es von einem Ordner der Liste in einen anderen, kann es als neues Foto gelten.
 
 ## Immich verbinden

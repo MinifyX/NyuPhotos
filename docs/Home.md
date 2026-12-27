@@ -33,7 +33,7 @@ Wie das alles geht, steht unter [Benutzen](Benutzen.md).
 - Das Setup ist nicht unterschrieben. Es fehlt also der digitale Nachweis, von wem es stammt.
 - Die App sucht nicht selbst nach neuen Fassungen.
 
-Geplant: HEIC, das Format der iPhones, außerdem Fotos von Netzlaufwerken und das Sichern zu Immich.
+Geplant: HEIC, das Format der iPhones, und das Sichern zu Immich.
 
 ## Wo du weiterliest
 
