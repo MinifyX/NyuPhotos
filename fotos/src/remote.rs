@@ -70,7 +70,7 @@ pub enum Told {
     Face(u32, Option<Picture>),
     Faced,
     /// `true` = das waren die letzten.
-    Sums(Vec<(u32, u64, [u8; 20])>, bool),
+    Sums(Vec<(u32, u64, [u8; 20])>, Option<bool>),
     Unkept,
 }
 
