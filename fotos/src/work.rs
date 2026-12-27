@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Alles, was dauern kann, läuft in eigenen Threads und meldet sich mit einer Nachricht beim Fenster: Ordner durchsehen, Aufnahmedaten lesen,
 //! Vorschaubilder, Importieren, Kopien.
-use crate::{cell::{self, read_all, write_all, Error, Reader}, net::Line, remote};
+use crate::{cell::{self, read_all, write_all, Error, Reader}, late::late, net::Line, remote};
 use alloc::{boxed::Box, collections::{BTreeMap, BTreeSet}, format, string::String, sync::Arc, vec::Vec};
 use client::{kernel32::*, last_error, Found, Mutex, NO_HANDLE};
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering::SeqCst};
 use grafik::png::Picture;
-use mediathek::{head::{self, Head, Kind}, immich, remote::{is_elsewhere, FAR}, state::{amount, long_side}, store, time, Library, Look, Moment, Path, Photo, Recipe, Seen};
+use mediathek::{head::{self, Head, Kind}, immich, library::{is_share, root}, remote::{is_elsewhere, FAR}, state::{amount, copy_name, long_side}, store, time, Library, Look, Moment, Path, Photo, Recipe, Seen};
 use ordner::names::{folded, free, join, name, units};
 use papierkorb::{ended, size_of};
 
@@ -22,6 +22,8 @@ pub const LARGE: u32 = 0x8004;
 pub const DONE: u32 = 0x8005;
 /// Ein geöffnetes Foto kam aus der Cloud (`Fetched`).
 pub const FETCHED: u32 = 0x8007;
+/// Eine Datei von einer Freigabe und was daneben liegt (`(Path, Vec<Seen>)`)
+pub const AROUND: u32 = 0x8008;
 
 const LINK: u32 = 0x400;
 /// Versteckt oder vom System
@@ -33,6 +35,8 @@ const MOST_WORKERS: usize = 8;
 /// So viele Vorschaubilder kommen höchstens gleichzeitig von Immich. Sie belegen keine der Stellen für Bilder von diesem PC, damit ein
 /// langsamer Server die nie aufhält.
 const MOST_FETCHERS: usize = 4;
+/// Dasselbe für Bilder von Freigaben: Ein langsames NAS hält keine vom PC auf.
+const MOST_FAR: usize = 4;
 /// So viele Punkte haben alle zusammen, die gerade entstehen. Ein noch größeres Bild entsteht allein.
 const MOST_POINTS: u64 = 200_000_000;
 
@@ -51,6 +55,9 @@ extern "system" {
     fn SetEvent(event: u64) -> i32;
     fn WaitForSingleObject(handle: u64, time: u32) -> u32;
 }
+late! { "kernel32.dll";
+    fn GetDriveTypeW(root: *const u16) -> u32;
+}
 /// SYSTEM_INFO
 #[repr(C)]
 #[derive(Default)]
@@ -60,8 +67,8 @@ struct SystemInfo {
     processors: u32,
     rest: [u32; 3],
 }
-/// Steigt mit jedem Durchsehen. Ein älterer Vorrat hört dann auf.
-static TURN: AtomicU32 = AtomicU32::new(0);
+/// Steigt mit jedem Durchsehen, einmal für diesen PC und einmal für Freigaben. Ein älterer Vorrat hört dann auf.
+static TURNS: [AtomicU32; 2] = [AtomicU32::new(0), AtomicU32::new(0)];
 
 pub fn spawn(work: impl FnOnce() + 'static) {
     // Ohne Thread dann eben hier, das Fenster steht solange.
@@ -118,7 +125,13 @@ pub unsafe fn exists(path: &[u16]) -> bool {
 }
 /// Ist das Laufwerk da, auf dem das liegt?
 pub unsafe fn has_drive(path: &[u16]) -> bool {
-    path.get(..3).is_some_and(|root| exists(root))
+    root(path).is_some_and(|root| exists(&root))
+}
+/// Liegt das im Netz, auch wenn die Freigabe einen Buchstaben hat? Dann kann jeder Zugriff lange dauern und gehört nie in den Thread des
+/// Fensters. Diese Frage selbst beantwortet Windows, ohne im Netz nachzusehen.
+pub unsafe fn is_far(path: &[u16]) -> bool {
+    // DRIVE_REMOTE
+    is_share(path) || root(path).is_some_and(|root| GetDriveTypeW(ended(&root).as_ptr()) == 4)
 }
 /// Was unter einem Ordner liegt. `whole` wird falsch, sobald sich etwas nicht lesen lässt.
 struct Walk {
@@ -156,30 +169,41 @@ unsafe fn walk(folder: &[u16], deep: bool) -> Walk {
     }
     walk
 }
+/// Sieht nach, was neben einer Datei auf einer Freigabe liegt.
+pub fn ask_around(window: u64, path: Path) {
+    spawn(move || unsafe {
+        let seen = around(&path);
+        send(window, AROUND, (path, seen));
+    });
+}
 /// Alles neben dieser Datei
 pub unsafe fn around(path: &[u16]) -> Vec<Seen> {
     ordner::names::parent(path).map_or(Vec::new(), |folder| walk(&folder, false).seen)
 }
 pub struct Scan {
-    pub folders: Vec<Look>,
+    /// Dazu, wie viele Bilder darin Formate haben, die „Fotos“ noch nicht zeigt
+    pub folders: Vec<(Look, usize)>,
     /// Liegen nicht mehr im Papierkorb
     pub left: Vec<u32>,
-    pub others: usize,
+    pub far: bool,
 }
-pub fn scan(window: u64, library: &Library) {
-    let folders = library.folders.clone();
+unsafe fn look_into(folder: Path) -> (Look, usize) {
+    let here = exists(&folder);
+    let walk = walk(&folder, true);
+    (Look { folder, seen: walk.seen, complete: walk.whole && here, here }, walk.others)
+}
+/// Eine Freigabe für sich, damit auf ein langsames NAS nichts anderes wartet
+pub fn scan_far(window: u64, folder: Path) {
+    spawn(move || unsafe { send(window, SCANNED, Scan { folders: Vec::from([look_into(folder)]), left: Vec::new(), far: true }) });
+}
+/// Alles auf diesem PC
+pub fn scan(window: u64, library: &Library, folders: Vec<Path>) {
     let bin: Vec<(u32, Path)> = library.photos.iter().filter(|photo| photo.file() != &photo.path).map(|photo| (photo.id, photo.file().clone())).collect();
     spawn(move || unsafe {
-        let mut others = 0;
-        let folders = folders.into_iter().map(|folder| {
-            let here = exists(&folder);
-            let walk = walk(&folder, true);
-            others += walk.others;
-            Look { folder, seen: walk.seen, complete: walk.whole && here, here }
-        }).collect();
+        let folders = folders.into_iter().map(|folder| look_into(folder)).collect();
         // Fehlt das ganze Laufwerk, sagt das nichts über den Papierkorb darauf.
-        let left = bin.into_iter().filter(|(_, path)| !exists(path) && has_drive(path)).map(|one| one.0).collect();
-        send(window, SCANNED, Scan { folders, left, others });
+        let left = bin.into_iter().filter(|(_, path)| !is_far(path) && !exists(path) && has_drive(path)).map(|one| one.0).collect();
+        send(window, SCANNED, Scan { folders, left, far: false });
     });
 }
 /// Liegt der Inhalt dieser Datei nur in der Cloud? Das steht im Ordner, die Datei bleibt dafür zu.
@@ -223,9 +247,10 @@ pub unsafe fn read_head(path: &[u16], loads: bool) -> Option<Vec<u8>> {
     good.then_some(data)
 }
 pub type Heads = Vec<(u32, u64, Option<Head>)>;
-/// Liest die Aufnahmedaten aller neuen Fotos und legt danach fehlende Vorschaubilder an.
-pub fn fill(window: u64, photos: Vec<Photo>) {
-    let turn = TURN.fetch_add(1, SeqCst) + 1;
+/// Liest die Aufnahmedaten aller neuen Fotos und legt danach fehlende Vorschaubilder an. `far` = von Freigaben, sie halten die anderen nicht auf.
+pub fn fill(window: u64, photos: Vec<Photo>, far: bool) {
+    let now = &TURNS[usize::from(far)];
+    let turn = now.fetch_add(1, SeqCst) + 1;
     spawn(move || unsafe {
         // THREAD_PRIORITY_BELOW_NORMAL: Das Fenster geht vor.
         SetThreadPriority(GetCurrentThread(), -1);
@@ -245,10 +270,10 @@ pub fn fill(window: u64, photos: Vec<Photo>) {
                 };
                 heads.push((photo.id, photo.changed, head));
             }
-            if TURN.load(SeqCst) != turn {
+            if now.load(SeqCst) != turn {
                 return;
             }
-            send(window, HEADS, (heads, good && 50 * (at + 1) < new.len()));
+            send(window, HEADS, (heads, good && 50 * (at + 1) < new.len(), far));
             // Ohne abgeschotteten Prozess liest auch niemand die übrigen.
             if !good {
                 break;
@@ -258,8 +283,8 @@ pub fn fill(window: u64, photos: Vec<Photo>) {
         photos.retain(|photo| !photo.broken && !photo.away);
         photos.reverse();
         let mut desk = DESK.lock();
-        if TURN.load(SeqCst) == turn {
-            desk.stock = photos;
+        if now.load(SeqCst) == turn {
+            desk.groups[usize::from(far)].stock = photos;
             drop(desk);
             staff();
         }
@@ -275,11 +300,29 @@ pub struct Order {
     pub grey: bool,
     /// Gesetzt, wenn es bei Immich liegt
     pub key: Option<immich::Key>,
+    /// Liegt auf einer Freigabe, siehe `is_far`
+    pub far: bool,
 }
 impl Order {
     /// Lässt es sich aus der Datei auf diesem PC machen? Liegt ihr Inhalt nur in der Cloud, erst wenn jemand das Foto öffnet.
     fn is_makeable(&self) -> bool {
         self.key.is_none() && !self.photo.away
+    }
+}
+/// Was neue Vorschaubilder angeht, einmal für diesen PC und einmal für Freigaben
+struct Group {
+    /// Alle Fotos, für den Vorrat, das nächste zuletzt
+    stock: Vec<Photo>,
+    /// Wie viele Threads gerade neue entstehen lassen, und wie viele davon nur für den Vorrat
+    makers: usize,
+    stocking: usize,
+    /// So viele Punkte haben die, die gerade entstehen.
+    points: u64,
+}
+impl Group {
+    const NEW: Self = Group { stock: Vec::new(), makers: 0, stocking: 0, points: 0 };
+    fn has_room(&self, photo: &Photo) -> bool {
+        self.points == 0 || self.points + points(photo) <= MOST_POINTS
     }
 }
 /// Was an Vorschaubildern zu tun ist. Drei Gruppen von Threads arbeiten daran: Die einen holen Fertiges aus dem Vorrat, das dauert nur
@@ -294,22 +337,17 @@ struct Desk {
     missing: BTreeSet<u32>,
     /// Daran arbeitet gerade jemand.
     active: BTreeSet<u32>,
-    /// Alle Fotos, für den Vorrat, das nächste zuletzt
-    stock: Vec<Photo>,
-    /// Wie viele Threads gerade nachsehen, neue entstehen lassen, und wie viele davon nur für den Vorrat
+    /// Wie viele Threads gerade nachsehen
     lookers: usize,
-    makers: usize,
-    stocking: usize,
-    /// So viele Punkte haben die, die gerade entstehen.
-    points: u64,
+    groups: [Group; 2],
     /// Fertig, aber noch nicht abgeholt
     done: Vec<Small>,
     /// Die Verbindung zu Immich und ihre Nummer, solange der Server antwortet
     line: Option<(Arc<Line>, u32)>,
     fetchers: usize,
 }
-static DESK: Mutex<Desk> = Mutex::new(Desk { window: 0, store: Vec::new(), plan: Vec::new(), missing: BTreeSet::new(), active: BTreeSet::new(), stock: Vec::new(), lookers: 0, makers: 0,
-    stocking: 0, points: 0, done: Vec::new(), line: None, fetchers: 0 });
+static DESK: Mutex<Desk> = Mutex::new(Desk { window: 0, store: Vec::new(), plan: Vec::new(), missing: BTreeSet::new(), active: BTreeSet::new(), lookers: 0, groups: [Group::NEW; 2],
+    done: Vec::new(), line: None, fetchers: 0 });
 /// Ereignis, das jedes fertige Vorschaubild meldet
 static ARRIVED: AtomicU64 = AtomicU64::new(0);
 static WORKERS: AtomicU32 = AtomicU32::new(2);
@@ -319,29 +357,27 @@ fn points(photo: &Photo) -> u64 {
     if photo.width == 0 { 12_000_000 } else { u64::from(photo.width) * u64::from(photo.height) }
 }
 impl Desk {
-    fn has_room(&self, photo: &Photo) -> bool {
-        self.points == 0 || self.points + points(photo) <= MOST_POINTS
-    }
     fn next_look(&self) -> Option<Photo> {
         self.plan.iter().map(|order| &order.photo).find(|photo| !self.missing.contains(&photo.id) && !self.active.contains(&photo.id)).cloned()
     }
     /// Das nächste neue und ob es nur für den Vorrat ist
-    fn next_make(&mut self, workers: usize) -> Option<(Photo, bool)> {
-        let open = self.plan.iter().filter(|order| order.is_makeable()).map(|order| &order.photo).find(|photo| self.missing.contains(&photo.id) && !self.active.contains(&photo.id));
+    fn next_make(&mut self, workers: usize, far: bool) -> Option<(Photo, bool)> {
+        let group = &mut self.groups[usize::from(far)];
+        let open = self.plan.iter().filter(|order| order.is_makeable() && order.far == far).map(|order| &order.photo).find(|photo| self.missing.contains(&photo.id) && !self.active.contains(&photo.id));
         if let Some(photo) = open {
             // Auch ein riesiges Bild kommt dran, sobald die anderen fertig sind.
-            return self.has_room(photo).then(|| (photo.clone(), false));
+            return group.has_room(photo).then(|| (photo.clone(), false));
         }
         // Die Hälfte bleibt frei, falls gleich wieder etwas zu sehen sein soll.
-        if self.stocking >= (workers / 2).max(1) {
+        if group.stocking >= (workers / 2).max(1) {
             return None;
         }
-        while let Some(photo) = self.stock.pop() {
+        while let Some(photo) = group.stock.pop() {
             if !self.active.contains(&photo.id) {
-                if self.has_room(&photo) {
+                if group.has_room(&photo) {
                     return Some((photo, true));
                 }
-                self.stock.push(photo);
+                group.stock.push(photo);
                 break;
             }
         }
@@ -399,32 +435,36 @@ pub unsafe fn wait(time: u32) {
 /// Startet so viele Threads, wie es gerade Arbeit gibt.
 fn staff() {
     let workers = WORKERS.load(SeqCst) as usize;
-    let (looks, makes, fetches) = {
+    let (looks, makes, fars, fetches) = {
         let mut desk = DESK.lock();
         let open = desk.plan.iter().filter(|order| !desk.active.contains(&order.photo.id));
         let (missing, unknown): (Vec<_>, Vec<_>) = open.partition(|order| desk.missing.contains(&order.photo.id));
-        let far = missing.iter().filter(|order| order.key.is_some()).count();
-        let fetches = if desk.line.is_some() { far.min(MOST_FETCHERS.saturating_sub(desk.fetchers)) } else { 0 };
+        let keyed = missing.iter().filter(|order| order.key.is_some()).count();
+        let fetches = if desk.line.is_some() { keyed.min(MOST_FETCHERS.saturating_sub(desk.fetchers)) } else { 0 };
         let looks = unknown.len().min(workers.saturating_sub(desk.lookers));
-        let stock = desk.stock.len().min((workers / 2).max(1).saturating_sub(desk.stocking));
-        let local = missing.iter().filter(|order| order.is_makeable()).count();
-        let makes = (local + stock).min(workers.saturating_sub(desk.makers));
+        let [makes, fars] = [(false, workers), (true, MOST_FAR)].map(|(far, workers)| {
+            let group = &desk.groups[usize::from(far)];
+            let stock = group.stock.len().min((workers / 2).max(1).saturating_sub(group.stocking));
+            let open = missing.iter().filter(|order| order.is_makeable() && order.far == far).count();
+            (open + stock).min(workers.saturating_sub(group.makers))
+        });
         desk.lookers += looks;
-        desk.makers += makes;
+        desk.groups[0].makers += makes;
+        desk.groups[1].makers += fars;
         desk.fetchers += fetches;
-        (looks, makes, fetches)
+        (looks, makes, fars, fetches)
     };
-    for number in 0..looks + makes + fetches {
-        let (is_look, is_make) = (number < looks, (looks..looks + makes).contains(&number));
+    for number in 0..looks + makes + fars + fetches {
+        let (is_look, is_make, is_far) = (number < looks, (looks..looks + makes + fars).contains(&number), number >= looks + makes);
         let started = try_spawn(move || unsafe {
             // THREAD_PRIORITY_BELOW_NORMAL: Das Fenster geht vor.
             SetThreadPriority(GetCurrentThread(), -1);
-            if is_look { look() } else if is_make { produce(workers) } else { fetch() }
+            if is_look { look() } else if is_make { produce(if is_far { MOST_FAR } else { workers }, is_far) } else { fetch() }
         });
         if started.is_err() {
             // Beim nächsten Zeichnen noch einmal
             let mut desk = DESK.lock();
-            *(if is_look { &mut desk.lookers } else if is_make { &mut desk.makers } else { &mut desk.fetchers }) -= 1;
+            *(if is_look { &mut desk.lookers } else if is_make { &mut desk.groups[usize::from(is_far)].makers } else { &mut desk.fetchers }) -= 1;
         }
     }
 }
@@ -456,17 +496,18 @@ unsafe fn look() {
     }
 }
 /// Lässt neue entstehen, erst für das Fenster, dann für den Vorrat.
-unsafe fn produce(workers: usize) {
+unsafe fn produce(workers: usize, far: bool) {
     loop {
         let (photo, stocks, store) = {
             let mut desk = DESK.lock();
-            let Some((photo, stocks)) = desk.next_make(workers) else {
-                desk.makers -= 1;
+            let Some((photo, stocks)) = desk.next_make(workers, far) else {
+                desk.groups[usize::from(far)].makers -= 1;
                 return;
             };
             desk.active.insert(photo.id);
-            desk.points += points(&photo);
-            desk.stocking += usize::from(stocks);
+            let group = &mut desk.groups[usize::from(far)];
+            group.points += points(&photo);
+            group.stocking += usize::from(stocks);
             (photo, stocks, desk.store.clone())
         };
         let has = stocks && has_small(&store, &photo);
@@ -474,13 +515,17 @@ unsafe fn produce(workers: usize) {
             if stocks {
                 DESK.lock().missing.insert(photo.id);
             }
-            deliver(&photo, make(&store, &photo, false));
+            let made = make(&store, &photo, false);
+            // Bricht das Netz mittendrin ab, sagt das nichts über das Bild.
+            let made = if far && matches!(made, Err(Error::Broken)) && !still_reads(photo.file()) { Err(Error::Away) } else { made };
+            deliver(&photo, made);
         }
         {
             let mut desk = DESK.lock();
             desk.active.remove(&photo.id);
-            desk.points -= points(&photo);
-            desk.stocking -= usize::from(stocks);
+            let group = &mut desk.groups[usize::from(far)];
+            group.points -= points(&photo);
+            group.stocking -= usize::from(stocks);
         }
         // Vielleicht ist jetzt Platz für mehrere oder für ein großes.
         if !has {
@@ -649,6 +694,11 @@ unsafe fn download(path: &[u16], go_on: impl Fn() -> bool) -> bool {
     CloseHandle(file);
     good
 }
+/// Lässt sich diese Datei auf einer Freigabe gerade ganz lesen, und das bequem in der Zeit, die der abgeschottete Prozess hat?
+unsafe fn still_reads(path: &[u16]) -> bool {
+    let end = GetTickCount64() + 30_000;
+    !is_away(path) && download(path, || GetTickCount64() < end)
+}
 /// Öffnet ein Foto für das Fenster. Nur hier und beim Speichern einer Kopie kommt eins aus der Cloud.
 pub fn ask_large(window: u64, photo: &Photo, side: u32, full: bool) {
     let (id, photo) = (photo.id, photo.clone());
@@ -676,16 +726,16 @@ pub fn ask_large(window: u64, photo: &Photo, side: u32, full: bool) {
     });
 }
 /// Schreibt die bearbeitete Fassung in voller Größe als neue Datei.
-pub fn save_copy(window: u64, photo: &Photo, target: Path) {
+pub fn save_copy(window: u64, photo: &Photo) {
     let photo = photo.clone();
     spawn(move || unsafe {
         // Seit dem Öffnen kann jemand den Platz wieder freigegeben haben.
         let here = !is_away(photo.file()) || download(photo.file(), || true);
         let ready = here.then(|| cell::open(photo.file(), 0).ok()).flatten().map(|opened| photo.recipe.apply(&opened.picture, true));
         let data = ready.and_then(|ready| mediathek::write::jpeg(&ready.pixels, ready.width, ready.height, 92));
-        let good = data.is_some_and(|data| save(&target, &mediathek::write::with_time(data, photo.taken), true));
-        let own = ordner::names::text(name(&target));
-        send(window, DONE, if good { format!("Gespeichert als „{own}“") } else { String::from("Die Kopie ließ sich nicht speichern") });
+        let target = copy_name(&photo.path, |path| exists(path));
+        let saved = target.zip(data).filter(|(target, data)| save(target, &mediathek::write::with_time(data.clone(), photo.taken), true));
+        send(window, DONE, saved.map_or("Die Kopie ließ sich nicht speichern".into(), |(target, _)| format!("Gespeichert als „{}“", ordner::names::text(name(&target)))));
     });
 }
 /// Hat die Datei aus der Mediathek denselben Inhalt wie die neue? Beide sind gleich groß. Liegt sie nur in der Cloud, zählt statt des Inhalts,

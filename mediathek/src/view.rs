@@ -98,7 +98,7 @@ fn side(state: &State, ui: &mut Ui) {
         }
         sign(ui.canvas, match at { 0 => MONITOR, IMMICH => PICTURE, _ => FOLDER }, one.left + 10, one.top + 13, 18, INK);
         let path = state.library.folders.get(at).map_or(String::new(), |path| ordner::names::text(path));
-        let (name, below) = match (at, state.away.contains(&at)) {
+        let (name, below) = match (at, state.is_away(at)) {
             (IMMICH, _) => ("Immich".into(), connect::short(state)),
             (_, true) => (folder_name(state, at), "Nicht angeschlossen".into()),
             (0, _) => ("Dieser PC".into(), folder_name(state, 0)),
@@ -306,7 +306,7 @@ fn empty(state: &State, ui: &mut Ui, area: &Rect) {
             Place::Immich | Place::Group(_) | Place::People => ("Hier ist noch nichts", "Was bei Immich dazukommt, steht nach dem nächsten Abgleich hier."),
             Place::Albums => ("Noch keine Alben", "„Neues Album“ in der Seitenleiste legt eins an."),
             Place::Album(_) => ("Das Album ist leer", "Fotos auswählen und auf „Zum Album“ klicken."),
-            Place::Folder(at) if state.away.contains(&at) => ("Nicht angeschlossen", "Die Fotos sind wieder da, sobald der Datenträger angeschlossen ist."),
+            Place::Folder(at) if state.is_away(at) => ("Nicht angeschlossen", "Die Fotos sind wieder da, sobald der Datenträger angeschlossen ist."),
             _ => ("Noch keine Fotos", "Lege Bilder in den Ordner „Bilder“ oder hole sie mit „Importieren“ von einem Stick oder einer Kamera."),
         }
     };

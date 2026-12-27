@@ -208,7 +208,7 @@ pub struct State {
     /// wieder an eine andere Stelle springen.
     pub reading: bool,
     /// Ordner, die gerade nicht da sind, zum Beispiel auf einem abgezogenen Stick
-    pub away: BTreeSet<usize>,
+    pub away: BTreeSet<Path>,
     /// Bilder in Formaten, die „Fotos“ noch nicht zeigen kann
     pub others: usize,
     pub notice: String,
@@ -273,6 +273,10 @@ impl State {
             FAR.. => self.remote.get(id).map(|far| &far.photo),
             _ => self.library.get(id),
         }
+    }
+    /// Ist dieser Ordner gerade nicht da?
+    pub fn is_away(&self, at: usize) -> bool {
+        self.library.folders.get(at).is_some_and(|folder| self.away.contains(folder))
     }
     /// Gehört es gerade dazu? Fehlende Dateien sind nicht zu sehen, ihr Eintrag bleibt aber.
     fn is_here(&self, photo: &Photo) -> bool {
@@ -1135,7 +1139,6 @@ impl State {
             Ask::DropFolder(at) if at > 0 && at < self.library.folders.len() => {
                 self.library.folders.remove(at);
                 self.library.settle();
-                self.away.clear();
                 self.jobs.extend([Job::Save, Job::Scan]);
                 self.act(Act::Place(Place::All), false);
             }
@@ -1224,18 +1227,17 @@ impl State {
         let near: BTreeSet<u32> = self.between(from, to).flat_map(|(_, tiles)| tiles).map(|tile| tile.id).chain(albums::covers(self, from, to).map(|cover| cover.0)).collect();
         self.thumbs.retain(|id, _| near.contains(id));
     }
-    /// Der Pfad für die fertige Fassung einer Bearbeitung: `Leuchtturm - bearbeitet.jpg`
-    pub fn copy_name(&self, id: u32, taken: impl FnMut(&[u16]) -> bool) -> Option<Path> {
-        use ordner::names::*;
-        let photo = self.photo(id)?;
-        let own = name(&photo.path);
-        let new = [&own[..ending(own, false)], &units(" - bearbeitet.jpg")].concat();
-        let folder = parent(&photo.path)?;
-        let mut taken = taken;
-        let mut full = |name: &[u16]| taken(&join(&folder, name));
-        let new = if full(&new) { free(&new, false, false, full)? } else { new };
-        Some(join(&folder, &new))
-    }
+}
+/// Der Pfad für die fertige Fassung einer Bearbeitung: `Leuchtturm - bearbeitet.jpg`
+pub fn copy_name(path: &[u16], taken: impl FnMut(&[u16]) -> bool) -> Option<Path> {
+    use ordner::names::*;
+    let own = name(path);
+    let new = [&own[..ending(own, false)], &units(" - bearbeitet.jpg")].concat();
+    let folder = parent(path)?;
+    let mut taken = taken;
+    let mut full = |name: &[u16]| taken(&join(&folder, name));
+    let new = if full(&new) { free(&new, false, false, full)? } else { new };
+    Some(join(&folder, &new))
 }
 /// Nur mit Fotos auf diesem PC lässt sich etwas machen.
 fn is_own(id: u32) -> bool {
@@ -1812,9 +1814,7 @@ mod tests {
     }
     #[test]
     fn copies_get_a_free_name() {
-        let window = Window::new();
-        let id = window.0.list[0];
-        let name = |taken: &[&str]| ordner::names::text(&window.0.copy_name(id, |path| taken.iter().any(|name| units(name) == path)).unwrap());
+        let name = |taken: &[&str]| ordner::names::text(&copy_name(&units(r"C:\Bilder\Bild 39.jpg"), |path| taken.iter().any(|name| units(name) == path)).unwrap());
         assert_eq!(name(&[]), r"C:\Bilder\Bild 39 - bearbeitet.jpg");
         assert_eq!(name(&[r"C:\Bilder\Bild 39 - bearbeitet.jpg"]), r"C:\Bilder\Bild 39 - bearbeitet (2).jpg");
     }

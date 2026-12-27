@@ -47,7 +47,8 @@ pub struct Session {
     /// Die gespeicherten Zugangsdaten werden noch entschlüsselt.
     opening: bool,
     syncing: bool,
-    hashing: bool,
+    /// Für diesen PC und für Freigaben: Ein langsames NAS hält sonst alles auf.
+    hashing: [bool; 2],
     /// Wann der letzte Abgleich endete und wann die Zeitleiste zuletzt neu geordnet wurde
     synced: u64,
     sorted: u64,
@@ -69,7 +70,7 @@ pub enum Told {
     Face(u32, Option<Picture>),
     Faced,
     /// `true` = das waren die letzten.
-    Sums(Vec<(u32, u64, [u8; 20])>, bool),
+    Sums(Vec<(u32, u64, [u8; 20])>, Option<bool>),
     Unkept,
 }
 
@@ -410,14 +411,17 @@ impl App {
     }
     /// Rechnet die Prüfsummen der Dateien aus, die dasselbe sein können wie ein Bild bei Immich.
     pub unsafe fn hash(&mut self, window: u64) {
-        if self.immich.hashing || self.state.link == Link::None {
+        if self.immich.hashing == [true; 2] || self.state.link == Link::None {
             return;
         }
-        let open = self.state.remote.unknown(&self.state.library);
-        if open.is_empty() {
+        let (far, near) = self.state.remote.unknown(&self.state.library).into_iter().partition(|one| work::is_far(&one.1));
+        self.hash_group(window, near, false);
+        self.hash_group(window, far, true);
+    }
+    unsafe fn hash_group(&mut self, window: u64, open: Vec<(u32, Path, u64)>, far: bool) {
+        if open.is_empty() || core::mem::replace(&mut self.immich.hashing[usize::from(far)], true) {
             return;
         }
-        self.immich.hashing = true;
         let turn = TURN.load(SeqCst);
         spawn(move || unsafe {
             idle_thread();
@@ -429,10 +433,10 @@ impl App {
                 sums.extend(sum_of(&path, turn).map(|sum| (id, changed, sum)));
                 if GetTickCount64() - last > 2000 {
                     last = GetTickCount64();
-                    Self::tell(window, turn, Told::Sums(core::mem::take(&mut sums), false));
+                    Self::tell(window, turn, Told::Sums(core::mem::take(&mut sums), None));
                 }
             }
-            Self::tell(window, turn, Told::Sums(sums, true));
+            Self::tell(window, turn, Told::Sums(sums, Some(far)));
         });
     }
     unsafe fn keep_index(&self) {
@@ -528,8 +532,8 @@ impl App {
             Told::Sums(sums, last) => {
                 self.state.remote.sums.extend(sums.into_iter().map(|(id, changed, sum)| (id, (changed, sum))));
                 self.state.remote_changed();
-                if last {
-                    self.immich.hashing = false;
+                if let Some(far) = last {
+                    self.immich.hashing[usize::from(far)] = false;
                     self.keep_index();
                 }
             }
